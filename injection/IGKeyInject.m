@@ -48,7 +48,7 @@
     self.title = @"钥匙日志";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
-    self.textView = [[UITextView alloc] initWithFrame:CGRectZero];
+    self.textView = [[UITextView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
     self.textView.translatesAutoresizingMaskIntoConstraints = NO;
     self.textView.editable = NO;
     self.textView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
