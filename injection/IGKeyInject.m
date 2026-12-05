@@ -64,7 +64,10 @@ static void IGExceptionHandler(NSException *exception) {
 @implementation IGPassWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *v = [super hitTest:point withEvent:event];
-    return (v == self || v == self.rootViewController.view) ? nil : v;
+    // 只有明确命中图标按钮才拦截，其余全部穿透给宿主 App。
+    // 这样即使按钮处于呼吸动画中也不会把触摸吞掉。
+    if ([v isKindOfClass:[UIButton class]]) return v;
+    return nil;
 }
 @end
 
@@ -123,6 +126,7 @@ static void IGExceptionHandler(NSException *exception) {
 
 @interface IGKeyInject () <IGKeyModuleDelegate>
 @property (nonatomic, strong) IGPassWindow *floatWindow;
+@property (nonatomic, strong) UIWindow *logWindow;
 @property (nonatomic, strong) UIButton *floatButton;
 @property (nonatomic, strong) NSMutableString *logBuffer;
 @property (nonatomic, strong) NSTimer *autoTimer;
@@ -546,41 +550,54 @@ static void IGExceptionHandler(NSException *exception) {
     }
 }
 
-#pragma mark - 日志页
+#pragma mark - 日志页（独立窗口，不依赖宿主 VC 层级）
 
-/// 用宿主 App 的前台 window 上真正的顶层 VC 来 present（浮窗那个空 VC 不能弹）。
-- (UIViewController *)hostTopViewController {
-    UIWindowScene *scene = nil;
+/// 取当前前台场景。日志页用它自己的 window 显示，避免 SwiftUI 自定义顶栏下
+/// 找宿主 VC present 失败（这正是图标版点不开日志页的根因）。
+- (UIWindowScene *)foregroundScene {
     for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
         if ([sc isKindOfClass:[UIWindowScene class]] &&
             sc.activationState == UISceneActivationStateForegroundActive) {
-            scene = (UIWindowScene *)sc;
-            break;
+            return (UIWindowScene *)sc;
         }
     }
-    UIViewController *base = nil;
-    for (UIWindow *win in scene.windows) {
-        if (win == self.floatWindow || win.hidden) continue;
-        UIViewController *r = win.rootViewController;
-        if (r && win.isKeyWindow) { base = r; break; }
-        if (r && !base) base = r;
-    }
-    while (base.presentedViewController) base = base.presentedViewController;
-    return base;
+    return nil;
 }
 
 - (void)openLog {
     [self appendLog:@"[点击] 打开日志页"];
-    IGLogViewController *logVC = [IGLogViewController new];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    UIViewController *host = [self hostTopViewController];
-    if (host) {
-        [host presentViewController:nav animated:YES completion:nil];
-    } else {
-        // 极端兜底：直接从浮窗 root 弹
-        [self.floatWindow.rootViewController presentViewController:nav animated:YES completion:nil];
+    if (self.logWindow && !self.logWindow.hidden) {
+        [self.logWindow makeKeyAndVisible];
+        [self appendLog:@"[点击] 日志页已在显示"];
+        return;
     }
+    UIWindowScene *scene = [self foregroundScene];
+    if (!scene) {
+        [self appendLog:@"[点击] 未找到前台场景，日志页未显示"];
+        return;
+    }
+
+    UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
+    w.windowLevel = UIWindowLevelAlert + 2;
+    w.backgroundColor = [UIColor systemBackgroundColor];
+
+    IGLogViewController *logVC = [IGLogViewController new];
+    logVC.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                             target:self
+                             action:@selector(closeLog)];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
+    w.rootViewController = nav;
+
+    self.logWindow = w;
+    [w makeKeyAndVisible];
+    [self appendLog:@"[点击] 日志页已显示"];
+}
+
+- (void)closeLog {
+    self.logWindow.hidden = YES;
+    self.logWindow = nil;
+    [self appendLog:@"[点击] 日志页已关闭"];
 }
 
 #pragma mark - IGKeyModuleDelegate
