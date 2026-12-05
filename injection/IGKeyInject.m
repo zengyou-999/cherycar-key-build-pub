@@ -143,6 +143,7 @@ static void IGExceptionHandler(NSException *exception) {
 @property (nonatomic, assign) NSInteger tickCount;
 @property (nonatomic, assign) NSTimeInterval lastActivateTry;
 @property (nonatomic, assign) NSTimeInterval lastConnectTry;
+@property (nonatomic, assign) IGKeyState currentState;
 @end
 
 @implementation IGKeyInject
@@ -327,6 +328,93 @@ static void IGExceptionHandler(NSException *exception) {
     [self autoTick];
 }
 
+#pragma mark - 图标定位 / 状态外观
+
+- (void)collectViews:(UIView *)v ofClass:(Class)cls into:(NSMutableArray *)out {
+    for (UIView *s in v.subviews) {
+        if ([s isKindOfClass:cls]) [out addObject:s];
+        [self collectViews:s ofClass:cls into:out];
+    }
+}
+
+/// 找宿主导航栏上最靠右的可点击按钮（通常是设置/更多），作为对齐参照。
+- (CGRect)anchorFrameInScene:(UIWindowScene *)scene {
+    for (UIWindow *win in scene.windows) {
+        if (win == self.floatWindow || win.hidden) continue;
+        UIView *root = win.rootViewController.view;
+        NSMutableArray *bars = [NSMutableArray new];
+        if ([root isKindOfClass:[UINavigationBar class]]) [bars addObject:root];
+        [self collectViews:root ofClass:[UINavigationBar class] into:bars];
+        for (UIView *bar in bars) {
+            NSMutableArray *items = [NSMutableArray new];
+            for (UIView *s in bar.subviews) {
+                NSString *cn = NSStringFromClass([s class]);
+                if ([s isKindOfClass:[UIControl class]] ||
+                    [cn rangeOfString:@"BarButton"].location != NSNotFound) {
+                    [items addObject:s];
+                }
+            }
+            CGRect best = CGRectZero;
+            for (UIView *item in items) {
+                CGRect f = [item convertRect:item.bounds toView:win];
+                if (f.size.width >= 18 && f.size.width <= 48 &&
+                    f.size.height >= 18 && f.size.height <= 48) {
+                    if (best.size.width == 0 || f.origin.x > best.origin.x) best = f;
+                }
+            }
+            if (best.size.width > 0) return best;
+            CGRect bf = [bar convertRect:bar.bounds toView:win];
+            if (bf.size.width > 0) {
+                return CGRectMake(bf.origin.x + bf.size.width - 46,
+                                  bf.origin.y + (bf.size.height - 30) / 2, 30, 30);
+            }
+        }
+    }
+    return CGRectZero;
+}
+
+/// 未连接=灰色呼吸闪烁，连接成功=蓝色常亮。
+- (void)applyButtonAppearance {
+    UIButton *b = self.floatButton;
+    if (!b) return;
+    BOOL connected = (self.currentState == IGKeyStateConnected);
+    [b.layer removeAllAnimations];
+    b.alpha = 1.0;
+    if (connected) {
+        b.tintColor = [UIColor systemBlueColor];
+        b.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.90];
+    } else {
+        b.tintColor = [UIColor lightGrayColor];
+        b.backgroundColor = [UIColor colorWithWhite:0.20 alpha:0.72];
+        [UIView animateWithDuration:0.9
+                              delay:0.0
+                            options:UIViewAnimationOptionCurveEaseInOut |
+                                    UIViewAnimationOptionRepeat |
+                                    UIViewAnimationOptionAutoreverse
+                         animations:^{ b.alpha = 0.35; }
+                         completion:nil];
+    }
+}
+
+- (void)placeButtonInScene:(UIWindowScene *)scene {
+    UIButton *b = self.floatButton;
+    if (!b || !self.floatWindow) return;
+    CGFloat side = b.frame.size.width;
+    CGRect anchor = [self anchorFrameInScene:scene];
+    CGFloat x, y;
+    if (anchor.size.width > 0) {
+        y = anchor.origin.y + (anchor.size.height - side) / 2;
+        x = anchor.origin.x - side - 8;               // 设置按钮左边，紧邻
+        if (x < self.floatWindow.safeAreaInsets.left + 4) {
+            x = anchor.origin.x + anchor.size.width + 8;  // 左侧放不下就放右边
+        }
+    } else {
+        x = self.floatWindow.safeAreaInsets.left + 12;    // 兜底：左上角
+        y = self.floatWindow.safeAreaInsets.top + 6;
+    }
+    b.frame = CGRectMake(x, y, side, side);
+}
+
 - (void)installBluetoothButton {
     if (self.floatButton) return;
     UIWindowScene *scene = nil;
@@ -352,23 +440,25 @@ static void IGExceptionHandler(NSException *exception) {
     w.rootViewController = vc;
     self.floatWindow = w;
 
-    CGFloat side = 34;
-    CGFloat top = w.safeAreaInsets.top + 8;
-    CGFloat right = w.bounds.size.width - side - 92;  // 设置按钮左边
-
+    CGFloat side = 30;
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(right, top, side, side);
+    b.frame = CGRectMake(0, 0, side, side);
     b.layer.cornerRadius = side / 2;
-    b.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.75];
-    b.tintColor = [UIColor whiteColor];
-    UIImage *img = [UIImage systemImageNamed:@"bluetooth"];
+    UIImage *img = [UIImage systemImageNamed:@"key.fill"];
+    if (!img) img = [UIImage systemImageNamed:@"key"];
     if (img) [b setImage:img forState:UIControlStateNormal];
-    else [b setTitle:@"蓝" forState:UIControlStateNormal];
+    else [b setTitle:@"🔑" forState:UIControlStateNormal];
     b.accessibilityLabel = @"钥匙日志";
     [b addTarget:self action:@selector(openLog) forControlEvents:UIControlEventTouchUpInside];
     [w addSubview:b];
     self.floatButton = b;
+    [self placeButtonInScene:scene];
+    [self applyButtonAppearance];
     w.hidden = NO;
+
+    // 导航栏稍后才布局完成，延迟再对齐一次
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self placeButtonInScene:scene]; });
 }
 
 #pragma mark - 全自动流程
@@ -454,6 +544,10 @@ static void IGExceptionHandler(NSException *exception) {
             __strong typeof(weakSelf) self = weakSelf;
             self.connecting = NO;
             if (!self) return;
+            if (!error) {
+                self.currentState = IGKeyStateConnected;
+                [self applyButtonAppearance];
+            }
             [self appendLog:error ? [NSString stringWithFormat:@"连接未成功：%@", error.localizedDescription]
                                    : @"车辆已连接，蓝牙钥匙可用"];
         }];
@@ -478,6 +572,8 @@ static void IGExceptionHandler(NSException *exception) {
 #pragma mark - IGKeyModuleDelegate
 
 - (void)keyModule:(IGKeyModule *)module didChangeState:(IGKeyState)state error:(NSError *)error {
+    self.currentState = state;
+    [self applyButtonAppearance];
     [self appendLog:[NSString stringWithFormat:@"状态变化：%ld%@", (long)state,
                      error ? [NSString stringWithFormat:@"：%@", error.localizedDescription] : @""]];
 }
