@@ -14,6 +14,13 @@
 #import <unistd.h>
 #import <fcntl.h>
 
+@class IGKeyInject;
+@interface IGKeyInject (IGLogAccess)
++ (instancetype)shared;
+- (NSString *)logText;
+- (void)appendLog:(NSString *)line;
+@end
+
 #pragma mark - 崩溃捕获（写日志，便于下次打开日志页看到堆栈）
 
 static char gIGCrashPath[1024] = {0};
