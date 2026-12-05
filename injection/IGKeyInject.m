@@ -324,45 +324,43 @@ static void IGExceptionHandler(NSException *exception) {
 
 #pragma mark - 图标定位 / 状态外观
 
-- (void)collectViews:(UIView *)v ofClass:(Class)cls into:(NSMutableArray *)out {
+/// 递归收集宿主 window 视图树里所有"看起来像右上角圆形图标按钮"的视图。
+/// 这个 App 用 SwiftUI 自定义顶栏，没有 UINavigationBar，只能按几何特征找。
+- (void)collectTappableViews:(UIView *)v into:(NSMutableArray *)out {
     for (UIView *s in v.subviews) {
-        if ([s isKindOfClass:cls]) [out addObject:s];
-        [self collectViews:s ofClass:cls into:out];
+        BOOL tappable = [s isKindOfClass:[UIControl class]] ||
+                        s.gestureRecognizers.count > 0 ||
+                        s.userInteractionEnabled;
+        if (tappable) [out addObject:s];
+        [self collectTappableViews:s into:out];
     }
 }
 
-/// 找宿主导航栏上最靠右的可点击按钮（通常是设置/更多），作为对齐参照。
+/// 找右上角那个设置齿轮（圆形、约 26~44pt、位于顶部 1/4 且靠右），作为对齐参照。
 - (CGRect)anchorFrameInScene:(UIWindowScene *)scene {
     for (UIWindow *win in scene.windows) {
         if (win == self.floatWindow || win.hidden) continue;
         UIView *root = win.rootViewController.view;
-        NSMutableArray *bars = [NSMutableArray new];
-        if ([root isKindOfClass:[UINavigationBar class]]) [bars addObject:root];
-        [self collectViews:root ofClass:[UINavigationBar class] into:bars];
-        for (UIView *bar in bars) {
-            NSMutableArray *items = [NSMutableArray new];
-            for (UIView *s in bar.subviews) {
-                NSString *cn = NSStringFromClass([s class]);
-                if ([s isKindOfClass:[UIControl class]] ||
-                    [cn rangeOfString:@"BarButton"].location != NSNotFound) {
-                    [items addObject:s];
-                }
-            }
-            CGRect best = (CGRect){0,0,0,0};
-            for (UIView *item in items) {
-                CGRect f = [item convertRect:item.bounds toView:win];
-                if (f.size.width >= 18 && f.size.width <= 48 &&
-                    f.size.height >= 18 && f.size.height <= 48) {
-                    if (best.size.width == 0 || f.origin.x > best.origin.x) best = f;
-                }
-            }
-            if (best.size.width > 0) return best;
-            CGRect bf = [bar convertRect:bar.bounds toView:win];
-            if (bf.size.width > 0) {
-                return CGRectMake(bf.origin.x + bf.size.width - 46,
-                                  bf.origin.y + (bf.size.height - 30) / 2, 30, 30);
-            }
+        if (!root) continue;
+        NSMutableArray *cands = [NSMutableArray new];
+        [self collectTappableViews:root into:cands];
+        CGFloat W = win.bounds.size.width;
+        CGFloat H = win.bounds.size.height;
+        CGRect best = (CGRect){0,0,0,0};
+        for (UIView *v in cands) {
+            if (v.hidden || v.alpha < 0.05) continue;
+            CGRect f = [v convertRect:v.bounds toView:win];
+            if (f.size.width < 24 || f.size.width > 46) continue;
+            if (f.size.height < 24 || f.size.height > 46) continue;
+            // 接近正方形（圆形图标）
+            if (fabs(f.size.width - f.size.height) > 8) continue;
+            // 右上角区域：x 在后 40%、y 在顶部 22%
+            if (f.origin.x < W * 0.60) continue;
+            if (f.origin.y > H * 0.22) continue;
+            // 取最靠右的那个
+            if (best.size.width == 0 || f.origin.x > best.origin.x) best = f;
         }
+        if (best.size.width > 0) return best;
     }
     return (CGRect){0,0,0,0};
 }
@@ -397,14 +395,14 @@ static void IGExceptionHandler(NSException *exception) {
     CGRect anchor = [self anchorFrameInScene:scene];
     CGFloat x, y;
     if (anchor.size.width > 0) {
+        // 找到设置齿轮：放它左边紧邻、垂直居中对齐
         y = anchor.origin.y + (anchor.size.height - side) / 2;
-        x = anchor.origin.x - side - 8;               // 设置按钮左边，紧邻
-        if (x < self.floatWindow.safeAreaInsets.left + 4) {
-            x = anchor.origin.x + anchor.size.width + 8;  // 左侧放不下就放右边
-        }
+        x = anchor.origin.x - side - 6;
     } else {
-        x = self.floatWindow.safeAreaInsets.left + 12;    // 兜底：左上角
-        y = self.floatWindow.safeAreaInsets.top + 6;
+        // 找不到：一律右上角固定位置，绝不放左上角（那里是车款下拉框）。
+        // 设置齿轮通常在右边缘内 16pt，直径 ~34pt，y 约在安全区下方 14pt。
+        x = self.floatWindow.bounds.size.width - side - 62;
+        y = self.floatWindow.safeAreaInsets.top + 12;
     }
     b.frame = CGRectMake(x, y, side, side);
 }
@@ -550,17 +548,39 @@ static void IGExceptionHandler(NSException *exception) {
 
 #pragma mark - 日志页
 
-- (UIViewController *)topViewController {
-    UIViewController *vc = self.floatWindow.rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    return vc;
+/// 用宿主 App 的前台 window 上真正的顶层 VC 来 present（浮窗那个空 VC 不能弹）。
+- (UIViewController *)hostTopViewController {
+    UIWindowScene *scene = nil;
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if ([sc isKindOfClass:[UIWindowScene class]] &&
+            sc.activationState == UISceneActivationStateForegroundActive) {
+            scene = (UIWindowScene *)sc;
+            break;
+        }
+    }
+    UIViewController *base = nil;
+    for (UIWindow *win in scene.windows) {
+        if (win == self.floatWindow || win.hidden) continue;
+        UIViewController *r = win.rootViewController;
+        if (r && win.isKeyWindow) { base = r; break; }
+        if (r && !base) base = r;
+    }
+    while (base.presentedViewController) base = base.presentedViewController;
+    return base;
 }
 
 - (void)openLog {
+    [self appendLog:@"[点击] 打开日志页"];
     IGLogViewController *logVC = [IGLogViewController new];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    [[self topViewController] presentViewController:nav animated:YES completion:nil];
+    UIViewController *host = [self hostTopViewController];
+    if (host) {
+        [host presentViewController:nav animated:YES completion:nil];
+    } else {
+        // 极端兜底：直接从浮窗 root 弹
+        [self.floatWindow.rootViewController presentViewController:nav animated:YES completion:nil];
+    }
 }
 
 #pragma mark - IGKeyModuleDelegate
