@@ -10,6 +10,38 @@
 #import "IGKeyModule.h"
 #import "IGKeyConfig.h"
 #import <UIKit/UIKit.h>
+#import <signal.h>
+#import <unistd.h>
+#import <fcntl.h>
+
+#pragma mark - 崩溃捕获（写日志，便于下次打开日志页看到堆栈）
+
+static char gIGCrashPath[1024] = {0};
+
+static void IGSignalHandler(int sig) {
+    if (gIGCrashPath[0]) {
+        int fd = open(gIGCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            char buf[64];
+            int n = snprintf(buf, sizeof(buf), "SIGNAL %d\n", sig);
+            if (n > 0) write(fd, buf, (size_t)n);
+            close(fd);
+        }
+    }
+    _exit(1);
+}
+
+static void IGExceptionHandler(NSException *exception) {
+    NSString *text = [NSString stringWithFormat:@"崩溃：%@ | %@\n%@",
+                      exception.name, exception.reason,
+                      [[exception callStackSymbols] componentsJoinedByString:@"\n"]];
+    [[IGKeyInject shared] performSelector:@selector(appendLog:) withObject:text];
+    if (gIGCrashPath[0]) {
+        const char *s = [text UTF8String];
+        int fd = open(gIGCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) { write(fd, s, strlen(s)); close(fd); }
+    }
+}
 
 #pragma mark - 兜底参数（公开仓库里是空值，构建时由 Secrets 注入）
 
@@ -116,6 +148,17 @@
 }
 
 + (void)load {
+    // 崩溃信息写到 App Caches，下次打开日志页会读出来
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (dir.length) {
+        NSString *p = [dir stringByAppendingPathComponent:@"ig_crash.log"];
+        strncpy(gIGCrashPath, [p fileSystemRepresentation], sizeof(gIGCrashPath) - 1);
+    }
+    NSSetUncaughtExceptionHandler(&IGExceptionHandler);
+    signal(SIGSEGV, IGSignalHandler);
+    signal(SIGBUS, IGSignalHandler);
+    signal(SIGABRT, IGSignalHandler);
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [[self shared] install];
@@ -127,6 +170,18 @@
     if (self) {
         _logBuffer = [NSMutableString string];
         [self appendLog:@"模块已注入，等待登录态…"];
+        // 读取上次崩溃记录
+        if (gIGCrashPath[0]) {
+            NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:gIGCrashPath]];
+            if (d.length) {
+                NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+                if (s.length) {
+                    [self appendLog:[NSString stringWithFormat:@"=== 上次崩溃 ===\n%@", s]];
+                    [@"" writeToFile:[NSString stringWithUTF8String:gIGCrashPath]
+                          atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                }
+            }
+        }
     }
     return self;
 }
@@ -313,6 +368,15 @@
 
 - (void)autoTick {
     self.tickCount++;
+    @try {
+        [self autoTickInner];
+    } @catch (NSException *e) {
+        [self appendLog:[NSString stringWithFormat:@"自动流程异常：%@ | %@（已跳过本次，继续重试）",
+                         e.name, e.reason ?: @""]];
+    }
+}
+
+- (void)autoTickInner {
     [self collectParams];
 
     IGKeyModule *m = [IGKeyModule shared];
@@ -344,7 +408,16 @@
         return;
     }
 
-    if (![m hasLocalKey]) {
+    BOOL hasKey = NO;
+    @try {
+        hasKey = [m hasLocalKey];
+    } @catch (NSException *e) {
+        [self appendLog:[NSString stringWithFormat:@"查询本机钥匙异常：%@ | %@", e.name, e.reason ?: @""]];
+        hasKey = NO;
+    }
+    [self appendLog:[NSString stringWithFormat:@"本机钥匙状态：%@", hasKey ? @"有" : @"无"]];
+
+    if (!hasKey) {
         if (self.activating) return;
         NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
         if (now - self.lastActivateTry < 30) return;

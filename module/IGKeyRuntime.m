@@ -94,8 +94,10 @@ id IGRtCall(id obj, NSString *selName, NSArray *args) {
     const char *ret = inv.methodSignature.methodReturnType;
     if (ret[0] == 'v') return nil;
     if (ret[0] == '@') {
-        __unsafe_unretained id out = nil;
-        [inv getReturnValue:&out];
+        // 先取到 unsafe 引用，再立刻转成 strong，避免 invoke 返回后对象被 autoreleasepool 回收
+        __unsafe_unretained id tmp = nil;
+        [inv getReturnValue:&tmp];
+        id out = tmp;
         return out;
     }
     return nil;

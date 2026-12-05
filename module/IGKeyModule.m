@@ -250,7 +250,18 @@ static NSError *IGMakeError(IGKeyError code, NSString *msg, NSError *underlying)
 
 - (BOOL)hasLocalKey {
     if (!self.kit || !self.vin.length) return NO;
-    id key = IGRtCall(self.kit, @"queryLocalKey:", @[self.vin]);
+    if (!IGRtResponds(self.kit, @"queryLocalKey:")) {
+        NSLog(@"[IGKeyModule] queryLocalKey 不响应");
+        return NO;
+    }
+    id key = nil;
+    @try {
+        key = IGRtCall(self.kit, @"queryLocalKey:", @[self.vin]);
+    } @catch (NSException *e) {
+        NSLog(@"[IGKeyModule] queryLocalKey 抛异常：%@ | %@", e.name, e.reason ?: @"");
+        return NO;
+    }
+    NSLog(@"[IGKeyModule] queryLocalKey 返回：%@", [key class]);
     if (!key || key == [NSNull null]) return NO;
     // 有些版本返回数组/字典，空集合也算没有
     if ([key isKindOfClass:[NSArray class]]) return [(NSArray *)key count] > 0;
