@@ -498,7 +498,6 @@ static NSError *IGMakeError(IGKeyError code, NSString *msg, NSError *underlying)
 
 /// selector 是 didReceiveLog:logLevel:，注意 logLevel 编码是 @（NSNumber），不是 q
 - (void)didReceiveLog:(id)log logLevel:(id)level {
-#if DEBUG
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) self = weakSelf;
@@ -506,7 +505,6 @@ static NSError *IGMakeError(IGKeyError code, NSString *msg, NSError *underlying)
         [self.delegate keyModule:self didLog:(log ? [log description] : @"")
                            level:[level respondsToSelector:@selector(integerValue)] ? [level integerValue] : 0];
     });
-#endif
 }
 
 @end

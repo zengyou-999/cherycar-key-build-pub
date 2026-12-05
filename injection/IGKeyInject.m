@@ -1,11 +1,9 @@
 //
 //  IGKeyInject.m
-//  注入 CheryCar.app 后的入口。
-//
-//  做三件事：
-//    1. 从 App 的 UserDefaults「chery.session.v1」读登录态（phone / vin / asdId / sdkToken）
-//    2. 把参数喂给 IGKeyModule 并初始化 SDK
-//    3. 在界面上加一个悬浮按钮，提供激活 / 连接 / 下发指令的入口（不需要改 App 的 UI 代码）
+//  注入 CheryCar.app 后的入口（全自动，无手动面板）
+//    1. 自动读登录态（支持 JSON / 二进制 plist / 遍历 UserDefaults）
+//    2. 登录后自动 start -> 自动激活 -> 自动连接，失败静默重试
+//    3. 顶部设置旁放一个蓝牙图标，点开只显示日志
 //
 
 #import "IGKeyInject.h"
@@ -13,16 +11,14 @@
 #import "IGKeyConfig.h"
 #import <UIKit/UIKit.h>
 
-#pragma mark - 兜底参数（你自己的车，来自智云互联日志）
+#pragma mark - 兜底参数（公开仓库里是空值，构建时由 Secrets 注入）
 
-// 如果从 session 里读不到 userId，就用这个值。也可以写 UserDefaults 的 ig.overrideUserId 覆盖。
 #define IG_FALLBACK_USERID  @""
-// 车辆蓝牙 MAC，CheryCar 的 session 里没有这个字段，只能按车写死
+#define IG_FALLBACK_MOBILE  @""
 #define IG_FALLBACK_BLEID   @""
-// 兜底 VIN（正常会从 session 读 vin）
 #define IG_FALLBACK_VIN     @""
 
-#pragma mark - 让悬浮窗不拦截其它触摸
+#pragma mark - 透传触摸的窗口
 
 @interface IGPassWindow : UIWindow
 @end
@@ -33,15 +29,81 @@
 }
 @end
 
+#pragma mark - 日志页
+
+@class IGKeyInject;
+@interface IGKeyInject (IGLogAccess)
++ (instancetype)shared;
+- (NSString *)logText;
+@end
+
+@interface IGLogViewController : UIViewController
+@property (nonatomic, strong) UITextView *textView;
+@end
+
+@implementation IGLogViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"钥匙日志";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    self.textView = [[UITextView alloc] initWithFrame:CGRectZero];
+    self.textView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.textView.editable = NO;
+    self.textView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    self.textView.textColor = [UIColor labelColor];
+    self.textView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.textView.text = [[IGKeyInject shared] logText];
+    [self.view addSubview:self.textView];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.textView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12],
+        [self.textView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12],
+        [self.textView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:12],
+        [self.textView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-12],
+    ]];
+
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
+                                                      target:self action:@selector(shareLog)],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                                                      target:self action:@selector(refreshLog)],
+    ];
+}
+
+- (void)refreshLog {
+    self.textView.text = [[IGKeyInject shared] logText];
+    [self.textView scrollRangeToVisible:NSMakeRange(self.textView.text.length, 0)];
+}
+
+- (void)shareLog {
+    NSArray *items = @[[[IGKeyInject shared] logText]];
+    UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
+    vc.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+@end
+
 #pragma mark - 注入入口
 
 @interface IGKeyInject () <IGKeyModuleDelegate>
 @property (nonatomic, strong) IGPassWindow *floatWindow;
 @property (nonatomic, strong) UIButton *floatButton;
+@property (nonatomic, strong) NSMutableString *logBuffer;
+@property (nonatomic, strong) NSTimer *autoTimer;
 @property (nonatomic, copy) NSString *currentUserId;
 @property (nonatomic, copy) NSString *currentMobile;
 @property (nonatomic, copy) NSString *currentVin;
 @property (nonatomic, copy) NSString *currentBleId;
+@property (nonatomic, assign) BOOL bound;
+@property (nonatomic, assign) BOOL started;
+@property (nonatomic, assign) BOOL activating;
+@property (nonatomic, assign) BOOL connecting;
+@property (nonatomic, assign) NSInteger tickCount;
+@property (nonatomic, assign) NSTimeInterval lastActivateTry;
+@property (nonatomic, assign) NSTimeInterval lastConnectTry;
 @end
 
 @implementation IGKeyInject
@@ -54,102 +116,168 @@
 }
 
 + (void)load {
-    // +load 阶段 UIApplication 还没准备好，延后一拍
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [[self shared] install];
     });
 }
 
-#pragma mark - 读 App 的登录态
-
-- (NSDictionary *)readSession {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    id raw = [ud objectForKey:@"chery.session.v1"];
-    if (!raw) {
-        NSUserDefaults *grp = [[NSUserDefaults alloc] initWithSuiteName:@"com.lu6618.cherycar.shared"];
-        raw = [grp objectForKey:@"chery.session.v1"];
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _logBuffer = [NSMutableString string];
+        [self appendLog:@"模块已注入，等待登录态…"];
     }
-    if ([raw isKindOfClass:[NSDictionary class]]) return raw;
+    return self;
+}
 
-    NSData *json = nil;
-    if ([raw isKindOfClass:[NSData class]]) json = raw;
-    else if ([raw isKindOfClass:[NSString class]]) json = [(NSString *)raw dataUsingEncoding:NSUTF8StringEncoding];
-    if (!json) return nil;
+#pragma mark - 日志
+
+- (NSString *)logText {
+    @synchronized (self.logBuffer) {
+        return [self.logBuffer copy];
+    }
+}
+
+- (void)appendLog:(NSString *)line {
+    if (!line) return;
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"HH:mm:ss";
+    NSString *stamp = [df stringFromDate:[NSDate date]];
+    NSString *entry = [NSString stringWithFormat:@"[%@] %@\n", stamp, line];
+    @synchronized (self.logBuffer) {
+        [self.logBuffer appendString:entry];
+        if (self.logBuffer.length > 200000) {
+            [self.logBuffer deleteCharactersInRange:NSMakeRange(0, self.logBuffer.length - 150000)];
+        }
+    }
+    NSLog(@"[IGKeyInject] %@", line);
+}
+
+#pragma mark - 会话读取（JSON / plist / 全量扫描）
+
+- (NSDictionary *)parseSessionValue:(id)raw {
+    if ([raw isKindOfClass:[NSDictionary class]]) return raw;
+    NSData *data = nil;
+    if ([raw isKindOfClass:[NSData class]]) data = raw;
+    else if ([raw isKindOfClass:[NSString class]]) data = [(NSString *)raw dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return nil;
 
     NSError *e = nil;
-    id obj = [NSJSONSerialization JSONObjectWithData:json options:0 error:&e];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&e];
+    if ([obj isKindOfClass:[NSDictionary class]]) return obj;
+
+    e = nil;
+    obj = [NSPropertyListSerialization propertyListWithData:data
+                                                    options:NSPropertyListImmutable
+                                                     format:NULL error:&e];
     return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
 }
 
-- (NSString *)pick:(NSString *)key from:(NSDictionary *)session fallback:(NSString *)fallback {
-    id v = session[key];
-    if ([v isKindOfClass:[NSString class]] && [v length] > 0) return v;
-    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
-    return fallback;
+- (NSDictionary *)findSession {
+    NSArray *keys = @[@"chery.session.v1", @"chery.session", @"session", @"Session", @"userInfo"];
+    NSArray *suites = @[@"com.lu6618.cherycar.shared", @"group.com.lu6618.cherycar", @"com.lu6618.cherycar"];
+    NSMutableArray *stores = [NSMutableArray arrayWithObject:[NSUserDefaults standardUserDefaults]];
+    for (NSString *name in suites) {
+        NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:name];
+        if (d) [stores addObject:d];
+    }
+
+    for (NSUserDefaults *store in stores) {
+        for (NSString *key in keys) {
+            NSDictionary *d = [self parseSessionValue:[store objectForKey:key]];
+            if (d) return d;
+        }
+        NSDictionary *all = [store dictionaryRepresentation];
+        for (NSString *key in all) {
+            NSDictionary *d = [self parseSessionValue:all[key]];
+            if (d && (d[@"phone"] || d[@"mobile"] || d[@"vin"] || d[@"asdId"])) return d;
+        }
+    }
+    return nil;
+}
+
+- (NSString *)pick:(NSArray *)keys from:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    for (NSString *key in keys) {
+        id v = dict[key];
+        if ([v isKindOfClass:[NSString class]] && [v length] > 0) return v;
+        if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
+    }
+    id user = dict[@"user"];
+    if ([user isKindOfClass:[NSDictionary class]]) {
+        for (NSString *key in keys) {
+            id v = ((NSDictionary *)user)[key];
+            if ([v isKindOfClass:[NSString class]] && [v length] > 0) return v;
+            if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
+        }
+    }
+    return nil;
 }
 
 - (void)collectParams {
-    NSDictionary *s = [self readSession] ?: @{};
+    NSDictionary *s = [self findSession] ?: @{};
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
 
-    // 手动覆盖优先，方便调试
-    NSString *uidOverride = [ud stringForKey:@"ig.overrideUserId"];
-    NSString *bleOverride = [ud stringForKey:@"ig.overrideBleId"];
-    NSString *vinOverride = [ud stringForKey:@"ig.overrideVin"];
+    NSString *uid = [ud stringForKey:@"ig.overrideUserId"]
+                  ?: [self pick:@[@"asdId", @"dtspId", @"userId", @"uid", @"id"] from:s]
+                  ?: IG_FALLBACK_USERID;
+    NSString *mobile = [ud stringForKey:@"ig.overrideMobile"]
+                     ?: [self pick:@[@"phone", @"mobile", @"Mobile", @"userPhone", @"telephone"] from:s]
+                     ?: IG_FALLBACK_MOBILE;
+    NSString *vin = [ud stringForKey:@"ig.overrideVin"]
+                  ?: [self pick:@[@"vin", @"VIN", @"vinCode", @"vehicleVin"] from:s]
+                  ?: IG_FALLBACK_VIN;
+    NSString *ble = [ud stringForKey:@"ig.overrideBleId"] ?: IG_FALLBACK_BLEID;
 
-    // session 里没有 userId，asdId / dtspId 是奇瑞账号体系里的 ID，先用它们试
-    NSString *uid = uidOverride ?: [self pick:@"asdId" from:s fallback:nil];
-    if (!uid) uid = [self pick:@"dtspId" from:s fallback:nil];
-    if (!uid) uid = IG_FALLBACK_USERID;
-
+    BOOL changed = ![uid isEqualToString:self.currentUserId] ||
+                   ![mobile isEqualToString:self.currentMobile] ||
+                   ![vin isEqualToString:self.currentVin];
     self.currentUserId = uid;
-    self.currentMobile = [self pick:@"phone" from:s fallback:@""];
-    self.currentVin = vinOverride ?: [self pick:@"vin" from:s fallback:IG_FALLBACK_VIN];
-    self.currentBleId = bleOverride ?: IG_FALLBACK_BLEID;
+    self.currentMobile = mobile;
+    self.currentVin = vin;
+    self.currentBleId = ble;
+
+    if (changed) {
+        [self appendLog:[NSString stringWithFormat:@"读到账号 user=%@ mobile=%@ vin=%@", uid, mobile, vin]];
+        self.bound = NO;
+        self.started = NO;
+    }
 }
 
-#pragma mark - 安装
+#pragma mark - 安装 UI
 
 - (void)install {
-    [self installFloatButton];
+    [self installBluetoothButton];
     [self collectParams];
 
     if (![IGKeyModule isAvailable]) {
-        [self alert:@"钥匙模块没加载" message:@"IngeekDK.framework / Ares.framework 没有随包打进去，或签名后 dyld 拒绝加载。"];
+        [self appendLog:@"框架未加载：IngeekDK / Ares 缺失或签名无效"];
         return;
     }
 
-    IGKeyModule *m = [IGKeyModule shared];
-    m.delegate = self;
-    [m bindAccountWithUserId:self.currentUserId mobile:self.currentMobile];
-    [m bindVehicleWithVin:self.currentVin bleId:self.currentBleId];
-
-    __weak typeof(self) weakSelf = self;
-    [m startWithCompletion:^(NSError *error) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        if (error) {
-            NSLog(@"[IGKeyInject] 初始化失败: %@", error);
-        } else {
-            NSLog(@"[IGKeyInject] SDK 就绪 vin=%@ user=%@ mobile=%@", self.currentVin, self.currentUserId, self.currentMobile);
-        }
-    }];
+    [IGKeyModule shared].delegate = self;
+    self.autoTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                      target:self
+                                                    selector:@selector(autoTick)
+                                                    userInfo:nil
+                                                     repeats:YES];
+    [self autoTick];
 }
 
-- (void)installFloatButton {
-    if (self.floatWindow) return;
-
+- (void)installBluetoothButton {
+    if (self.floatButton) return;
     UIWindowScene *scene = nil;
     for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-        if ([sc isKindOfClass:[UIWindowScene class]] && sc.activationState == UISceneActivationStateForegroundActive) {
+        if ([sc isKindOfClass:[UIWindowScene class]] &&
+            sc.activationState == UISceneActivationStateForegroundActive) {
             scene = (UIWindowScene *)sc;
             break;
         }
     }
     if (!scene) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [self installFloatButton]; });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self installBluetoothButton]; });
         return;
     }
 
@@ -162,23 +290,97 @@
     w.rootViewController = vc;
     self.floatWindow = w;
 
-    CGFloat size = 48;
-    CGFloat x = w.bounds.size.width - size - 12;
-    CGFloat y = w.bounds.size.height - size - 90;
+    CGFloat side = 34;
+    CGFloat top = w.safeAreaInsets.top + 8;
+    CGFloat right = w.bounds.size.width - side - 92;  // 设置按钮左边
+
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(x, y, size, size);
-    b.layer.cornerRadius = size / 2;
-    b.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.82];
+    b.frame = CGRectMake(right, top, side, side);
+    b.layer.cornerRadius = side / 2;
+    b.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.75];
     b.tintColor = [UIColor whiteColor];
-    [b setTitle:@"钥匙" forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    [b addTarget:self action:@selector(openMenu) forControlEvents:UIControlEventTouchUpInside];
+    UIImage *img = [UIImage systemImageNamed:@"bluetooth"];
+    if (img) [b setImage:img forState:UIControlStateNormal];
+    else [b setTitle:@"蓝" forState:UIControlStateNormal];
+    b.accessibilityLabel = @"钥匙日志";
+    [b addTarget:self action:@selector(openLog) forControlEvents:UIControlEventTouchUpInside];
     [w addSubview:b];
     self.floatButton = b;
     w.hidden = NO;
 }
 
-#pragma mark - 面板
+#pragma mark - 全自动流程
+
+- (void)autoTick {
+    self.tickCount++;
+    [self collectParams];
+
+    IGKeyModule *m = [IGKeyModule shared];
+    if (!self.bound) {
+        [m bindAccountWithUserId:self.currentUserId mobile:self.currentMobile];
+        [m bindVehicleWithVin:self.currentVin bleId:self.currentBleId];
+        self.bound = YES;
+        [self appendLog:@"已绑定账号与车辆，准备初始化"];
+    }
+
+    if (!self.started) {
+        if (m.state == IGKeyStateReady || m.state == IGKeyStateActivated || m.state == IGKeyStateConnected) {
+            self.started = YES;
+        } else if (m.state != IGKeyStateInitializing) {
+            [self appendLog:@"初始化 SDK…"];
+            __weak typeof(self) weakSelf = self;
+            [m startWithCompletion:^(NSError *error) {
+                __strong typeof(weakSelf) self = weakSelf;
+                if (!self) return;
+                if (error) {
+                    [self appendLog:[NSString stringWithFormat:@"初始化失败：%@", error.localizedDescription]];
+                    self.started = NO;
+                } else {
+                    self.started = YES;
+                    [self appendLog:@"SDK 初始化完成"];
+                }
+            }];
+        }
+        return;
+    }
+
+    if (![m hasLocalKey]) {
+        if (self.activating) return;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now - self.lastActivateTry < 30) return;
+        self.lastActivateTry = now;
+        self.activating = YES;
+        [self appendLog:@"本机无钥匙，尝试自动激活（需要在车旁）…"];
+        __weak typeof(self) weakSelf = self;
+        [m activateInCarWithCompletion:^(NSError *error) {
+            __strong typeof(weakSelf) self = weakSelf;
+            self.activating = NO;
+            if (!self) return;
+            [self appendLog:error ? [NSString stringWithFormat:@"激活未成功：%@", error.localizedDescription]
+                                   : @"本机钥匙已生成"];
+        }];
+        return;
+    }
+
+    if (m.state != IGKeyStateConnected) {
+        if (self.connecting) return;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now - self.lastConnectTry < 15) return;
+        self.lastConnectTry = now;
+        self.connecting = YES;
+        [self appendLog:@"尝试自动连接车辆…"];
+        __weak typeof(self) weakSelf = self;
+        [m connectWithCompletion:^(NSError *error) {
+            __strong typeof(weakSelf) self = weakSelf;
+            self.connecting = NO;
+            if (!self) return;
+            [self appendLog:error ? [NSString stringWithFormat:@"连接未成功：%@", error.localizedDescription]
+                                   : @"车辆已连接，蓝牙钥匙可用"];
+        }];
+    }
+}
+
+#pragma mark - 日志页
 
 - (UIViewController *)topViewController {
     UIViewController *vc = self.floatWindow.rootViewController;
@@ -186,131 +388,35 @@
     return vc;
 }
 
-- (void)alert:(NSString *)title message:(NSString *)message {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
-                                                                message:message
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
-    [[self topViewController] presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)openMenu {
-    IGKeyModule *m = [IGKeyModule shared];
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"数字钥匙"
-                                                                message:[NSString stringWithFormat:@"VIN %@\n用户 %@\n状态 %ld",
-                                                                         self.currentVin ?: @"-", self.currentUserId ?: @"-", (long)m.state]
-                                                         preferredStyle:UIAlertControllerStyleActionSheet];
-    ac.popoverPresentationController.sourceView = self.floatButton;
-    ac.popoverPresentationController.sourceRect = self.floatButton.bounds;
-
-    __weak typeof(self) weakSelf = self;
-    [ac addAction:[UIAlertAction actionWithTitle:@"查看状态" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        __strong typeof(weakSelf) self = weakSelf;
-        [self showStatus];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"首次激活（人到车里）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        __strong typeof(weakSelf) self = weakSelf;
-        [self activate];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"连接车辆" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        __strong typeof(weakSelf) self = weakSelf;
-        [self connect];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"断开" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [[IGKeyModule shared] disconnect];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"发送指令（command/tag）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        __strong typeof(weakSelf) self = weakSelf;
-        [self promptCommand];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [[self topViewController] presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)showStatus {
-    IGKeyModule *m = [IGKeyModule shared];
-    NSString *msg = [NSString stringWithFormat:@"状态: %ld\n本机有钥匙: %@\n连接状态: %ld\nvin: %@\nuserId: %@\nmobile: %@\nbleId: %@",
-                     (long)m.state, [m hasLocalKey] ? @"是" : @"否", (long)[m connectionStatus],
-                     self.currentVin ?: @"-", self.currentUserId ?: @"-", self.currentMobile ?: @"-", self.currentBleId ?: @"-"];
-    [self alert:@"钥匙状态" message:msg];
-}
-
-- (void)activate {
-    __weak typeof(self) weakSelf = self;
-    [[IGKeyModule shared] activateInCarWithCompletion:^(NSError *error) {
-        __strong typeof(weakSelf) self = weakSelf;
-        [self alert:error ? @"激活失败" : @"激活成功"
-            message:error ? error.localizedDescription : @"本机已生成钥匙，之后不用再到车边做这一步。"];
-    }];
-}
-
-- (void)connect {
-    __weak typeof(self) weakSelf = self;
-    [[IGKeyModule shared] connectWithCompletion:^(NSError *error) {
-        __strong typeof(weakSelf) self = weakSelf;
-        [self alert:error ? @"连接失败" : @"已连接"
-            message:error ? error.localizedDescription : @"现在可以下发车控指令了。"];
-    }];
-}
-
-- (void)promptCommand {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"发送指令"
-                                                                message:@"command 与 tag 由云端车辆能力集下发，填十进制或 0x 十六进制"
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"command，例如 0x50";
-        tf.text = @"0x50";
-    }];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"tag，例如 0";
-        tf.text = @"0";
-    }];
-    __weak typeof(self) weakSelf = self;
-    [ac addAction:[UIAlertAction actionWithTitle:@"发送" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        __strong typeof(weakSelf) self = weakSelf;
-        NSInteger cmd = [self parseNumber:ac.textFields[0].text];
-        uint8_t tag = (uint8_t)[self parseNumber:ac.textFields[1].text];
-        [[IGKeyModule shared] sendCommand:cmd tag:tag value:nil
-                               completion:^(id response, NSError *error) {
-            __strong typeof(weakSelf) self2 = weakSelf;
-            NSString *msg = error ? error.localizedDescription : [NSString stringWithFormat:@"%@", response ?: @"已下发"];
-            [self2 alert:error ? @"下发失败" : @"已下发" message:msg];
-        }];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [[self topViewController] presentViewController:ac animated:YES completion:nil];
-}
-
-- (NSInteger)parseNumber:(NSString *)s {
-    unsigned long long v = 0;
-    if ([[s lowercaseString] hasPrefix:@"0x"]) {
-        [[NSScanner scannerWithString:[s substringFromIndex:2]] scanHexLongLong:&v];
-    } else {
-        v = [s longLongValue];
-    }
-    return (NSInteger)v;
+- (void)openLog {
+    IGLogViewController *logVC = [IGLogViewController new];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [[self topViewController] presentViewController:nav animated:YES completion:nil];
 }
 
 #pragma mark - IGKeyModuleDelegate
 
 - (void)keyModule:(IGKeyModule *)module didChangeState:(IGKeyState)state error:(NSError *)error {
-    NSLog(@"[IGKeyInject] state=%ld error=%@", (long)state, error);
-    NSString *title = @"钥匙状态变化";
-    NSString *msg = [NSString stringWithFormat:@"%ld%@", (long)state, error ? [NSString stringWithFormat:@"\n%@", error.localizedDescription] : @""];
-    [self alert:title message:msg];
+    [self appendLog:[NSString stringWithFormat:@"状态变化：%ld%@", (long)state,
+                     error ? [NSString stringWithFormat:@"：%@", error.localizedDescription] : @""]];
 }
 
-- (void)keyModule:(IGKeyModule *)module didReceiveCommandResult:(id)response error:(NSError *)error {
-    [self alert:error ? @"指令失败" : @"指令结果"
-        message:[NSString stringWithFormat:@"%@", response ?: (error.localizedDescription ?: @"")]];
-}
-
-- (void)keyModule:(IGKeyModule *)module didReceivePairCode:(NSString *)code vin:(NSString *)vin {
-    [self alert:@"配对码" message:code];
+- (void)keyModule:(IGKeyModule *)module didLog:(NSString *)line level:(NSInteger)level {
+    [self appendLog:line];
 }
 
 - (void)keyModuleDidFinishPairing:(IGKeyModule *)module {
-    [self alert:@"配对完成" message:@"本机钥匙已生成。"];
+    self.activating = NO;
+    [self appendLog:@"配对完成，本机钥匙已写入"];
+}
+
+- (void)keyModule:(IGKeyModule *)module didReceivePairCode:(NSString *)code vin:(NSString *)vin {
+    [self appendLog:[NSString stringWithFormat:@"配对码：%@（VIN %@）", code, vin ?: @"-"]];
+}
+
+- (void)keyModule:(IGKeyModule *)module didReceiveCommandResult:(id)response error:(NSError *)error {
+    [self appendLog:[NSString stringWithFormat:@"指令结果：%@ %@", response ?: @"-", error ?: @""]];
 }
 
 @end

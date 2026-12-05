@@ -24,11 +24,15 @@ jobs:
       - name: 注入车辆参数
         env:
           UID_VAL: ${{ secrets.IG_USER_ID }}
+          MOBILE_VAL: ${{ secrets.IG_MOBILE }}
           BLE_VAL: ${{ secrets.IG_BLE_ID }}
           VIN_VAL: ${{ secrets.IG_VIN }}
         run: |
           if [ -n "$UID_VAL" ]; then
             sed -i "" "s/#define IG_FALLBACK_USERID  @\"[^\"]*\"/#define IG_FALLBACK_USERID  @\"$UID_VAL\"/" injection/IGKeyInject.m
+          fi
+          if [ -n "$MOBILE_VAL" ]; then
+            sed -i "" "s/#define IG_FALLBACK_MOBILE  @\"[^\"]*\"/#define IG_FALLBACK_MOBILE  @\"$MOBILE_VAL\"/" injection/IGKeyInject.m
           fi
           if [ -n "$BLE_VAL" ]; then
             sed -i "" "s/#define IG_FALLBACK_BLEID   @\"[^\"]*\"/#define IG_FALLBACK_BLEID   @\"$BLE_VAL\"/" injection/IGKeyInject.m
