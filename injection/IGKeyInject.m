@@ -20,6 +20,8 @@
 - (NSString *)logText;
 - (void)appendLog:(NSString *)line;
 - (void)diag:(NSString *)msg;
+- (NSString *)statusSummary;
+- (BOOL)isConnected;
 @end
 
 #pragma mark - 崩溃捕获（写日志，便于下次打开日志页看到堆栈）
@@ -84,6 +86,7 @@ static void IGExceptionHandler(NSException *exception) {
 #pragma mark - 日志页
 
 @interface IGLogViewController : UIViewController
+@property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UITextView *textView;
 @end
 
@@ -91,42 +94,75 @@ static void IGExceptionHandler(NSException *exception) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"钥匙日志";
+    self.title = @"蓝牙钥匙日志";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
-    self.textView = [[UITextView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
+    // 顶部状态栏：实时显示蓝牙连接状态
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusLabel.numberOfLines = 0;
+    self.statusLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    self.statusLabel.textColor = [UIColor labelColor];
+    self.statusLabel.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.statusLabel.layer.cornerRadius = 8;
+    self.statusLabel.clipsToBounds = YES;
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:self.statusLabel];
+
+    self.textView = [[UITextView alloc] init];
     self.textView.translatesAutoresizingMaskIntoConstraints = NO;
     self.textView.editable = NO;
     self.textView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
     self.textView.textColor = [UIColor labelColor];
     self.textView.backgroundColor = [UIColor secondarySystemBackgroundColor];
-    self.textView.text = [[IGKeyInject shared] logText];
     [self.view addSubview:self.textView];
 
+    CGFloat pad = 12;
     [NSLayoutConstraint activateConstraints:@[
-        [self.textView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12],
-        [self.textView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12],
-        [self.textView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:12],
-        [self.textView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-12],
+        [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:pad],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-pad],
+        [self.statusLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:pad],
+        [self.statusLabel.heightAnchor constraintGreaterThanOrEqualToConstant:64],
+
+        [self.textView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:pad],
+        [self.textView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-pad],
+        [self.textView.topAnchor constraintEqualToAnchor:self.statusLabel.bottomAnchor constant:pad],
+        [self.textView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-pad],
     ]];
 
+    // 左上角「关闭」——只关页面；右上角刷新/分享——只动内容。
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closePage)];
     self.navigationItem.rightBarButtonItems = @[
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
-                                                      target:self action:@selector(shareLog)],
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                                                       target:self action:@selector(refreshLog)],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
+                                                      target:self action:@selector(shareLog)],
     ];
+
+    [self refreshLog];
 }
 
+- (void)closePage {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+/// 只刷新显示，不关闭页面。状态栏和日志一起更新。
 - (void)refreshLog {
-    self.textView.text = [[IGKeyInject shared] logText];
+    IGKeyInject *ig = [IGKeyInject shared];
+    BOOL connected = [ig isConnected];
+    self.statusLabel.text = [NSString stringWithFormat:@"蓝牙钥匙：%@\n%@",
+                             connected ? @"已连接 ✅" : @"未连接（灰色闪烁）",
+                             [ig statusSummary]];
+    self.statusLabel.textColor = connected ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
+    self.textView.text = [ig logText];
     [self.textView scrollRangeToVisible:NSMakeRange(self.textView.text.length, 0)];
 }
 
 - (void)shareLog {
     NSArray *items = @[[[IGKeyInject shared] logText]];
     UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
-    vc.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
+    vc.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.lastObject;
     [self presentViewController:vc animated:YES completion:nil];
 }
 
@@ -232,9 +268,7 @@ static void IGExceptionHandler(NSException *exception) {
     NSDateFormatter *df = [NSDateFormatter new];
     df.dateFormat = @"HH:mm:ss.SSS";
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
-    @synchronized (self.logBuffer) {
-        [self.logBuffer appendString:line];
-    }
+    // 只写文件，不进 logBuffer——避免诊断记录污染用户在日志页看到的内容。
     if (!gIGCrashPath[0]) return;
     NSString *dir = [[NSString stringWithUTF8String:gIGCrashPath] stringByDeletingLastPathComponent];
     NSString *p = [dir stringByAppendingPathComponent:@"ig_diag.log"];
@@ -603,69 +637,37 @@ static void IGExceptionHandler(NSException *exception) {
     return nil;
 }
 
-/// 连接状态摘要，放进 alert 标题，用户点图标立刻能看到是否连上。
+- (BOOL)isConnected {
+    return self.currentState == IGKeyStateConnected;
+}
+
+/// 连接状态摘要，日志页顶部实时显示。
 - (NSString *)statusSummary {
     IGKeyModule *m = [IGKeyModule shared];
-    NSString *conn = (self.currentState == IGKeyStateConnected) ? @"已连接" : @"未连接";
     NSString *key = @"?";
     @try { key = [m hasLocalKey] ? @"有" : @"无"; } @catch (__unused NSException *e) {}
-    return [NSString stringWithFormat:@"蓝牙钥匙：%@\n本机钥匙：%@\nSDK 状态：%ld",
-            conn, key, (long)m.state];
+    return [NSString stringWithFormat:@"本机钥匙：%@    SDK 状态：%ld", key, (long)m.state];
 }
 
 - (void)openLog {
     [self diag:@">>> openLog 被调用"];
     [self appendLog:@"[点击] 打开日志页"];
 
-    NSString *title = [self statusSummary];
-    NSString *body = [self logText];
-    if (body.length > 1200) body = [body substringFromIndex:body.length - 1200];
-
-    // 首选：复用中文版验证过能弹的路径——浮窗自己的 rootVC 弹 Alert。
+    // 已经打开就不重复弹
     UIViewController *host = self.floatWindow.rootViewController;
-    if (host && !host.presentedViewController) {
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
-                                                                    message:body
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"刷新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            __weak typeof(self) ws = self;
-            // 先关掉当前 Alert 再重开，否则 presentedViewController 非空会走兜底窗口。
-            [host dismissViewControllerAnimated:NO completion:^{
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [ws openLog];
-                });
-            }];
-        }]];
-        [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
-        [host presentViewController:ac animated:YES completion:^{
-            [self diag:@"Alert 弹出成功（浮窗 rootVC）"];
-        }];
-        [self diag:@"已调用 present（浮窗 rootVC）"];
+    if (host.presentedViewController) {
+        [self diag:@"日志页已打开，忽略重复点击"];
         return;
     }
 
-    // 兜底：独立窗口显示完整日志页。
-    [self diag:[NSString stringWithFormat:@"浮窗 rootVC 不可用，走独立窗口 host=%@", host ?: @"nil"]];
-    if (self.logWindow && !self.logWindow.hidden) {
-        [self.logWindow makeKeyAndVisible];
-        return;
-    }
-    UIWindowScene *scene = [self foregroundScene];
-    if (!scene) {
-        [self diag:@"兜底失败：未找到前台场景"];
-        return;
-    }
-    UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
-    w.windowLevel = UIWindowLevelAlert + 2;
-    w.backgroundColor = [UIColor systemBackgroundColor];
+    // 用浮窗自己的 rootVC present 真正的日志页（中文版验证过能弹）。
+    // 页面自带：左上角 Done 关闭、右上角刷新/分享，刷新只更新内容不关页。
     IGLogViewController *logVC = [IGLogViewController new];
-    logVC.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeLog)];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
-    w.rootViewController = nav;
-    self.logWindow = w;
-    [w makeKeyAndVisible];
-    [self diag:@"独立日志窗口已显示"];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [host presentViewController:nav animated:YES completion:^{
+        [self diag:@"日志页 present 成功"];
+    }];
 }
 
 - (void)closeLog {
