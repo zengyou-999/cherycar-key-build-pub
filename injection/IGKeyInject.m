@@ -70,12 +70,6 @@ static void IGExceptionHandler(NSException *exception) {
 
 #pragma mark - 日志页
 
-@class IGKeyInject;
-@interface IGKeyInject (IGLogAccess)
-+ (instancetype)shared;
-- (NSString *)logText;
-@end
-
 @interface IGLogViewController : UIViewController
 @property (nonatomic, strong) UITextView *textView;
 @end
@@ -354,7 +348,7 @@ static void IGExceptionHandler(NSException *exception) {
                     [items addObject:s];
                 }
             }
-            CGRect best = CGRectZero;
+            CGRect best = (CGRect){0,0,0,0};
             for (UIView *item in items) {
                 CGRect f = [item convertRect:item.bounds toView:win];
                 if (f.size.width >= 18 && f.size.width <= 48 &&
@@ -370,7 +364,7 @@ static void IGExceptionHandler(NSException *exception) {
             }
         }
     }
-    return CGRectZero;
+    return (CGRect){0,0,0,0};
 }
 
 /// 未连接=灰色呼吸闪烁，连接成功=蓝色常亮。
