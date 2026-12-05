@@ -19,6 +19,7 @@
 + (instancetype)shared;
 - (NSString *)logText;
 - (void)appendLog:(NSString *)line;
+- (void)diag:(NSString *)msg;
 @end
 
 #pragma mark - 崩溃捕获（写日志，便于下次打开日志页看到堆栈）
@@ -64,9 +65,11 @@ static void IGExceptionHandler(NSException *exception) {
 @implementation IGPassWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *v = [super hitTest:point withEvent:event];
-    // 只有明确命中图标按钮才拦截，其余全部穿透给宿主 App。
-    // 这样即使按钮处于呼吸动画中也不会把触摸吞掉。
-    if ([v isKindOfClass:[UIButton class]]) return v;
+    // 命中图标才拦截，其余穿透给宿主 App。
+    if ([v isKindOfClass:[UIButton class]]) {
+        [[IGKeyInject shared] diag:@"hitTest=按钮，拦截"];
+        return v;
+    }
     return nil;
 }
 @end
@@ -213,6 +216,27 @@ static void IGExceptionHandler(NSException *exception) {
         }
     }
     NSLog(@"[IGKeyInject] %@", line);
+}
+
+/// 诊断写入文件（真机 NSLog 会被 <private> 遮蔽，文件不会）。
+/// 路径：Caches/ig_diag.log，爱思「文件共享/App 容器」可直接导出。
+- (void)diag:(NSString *)msg {
+    if (!msg) return;
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"HH:mm:ss.SSS";
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
+    @synchronized (self.logBuffer) {
+        [self.logBuffer appendString:line];
+    }
+    if (!gIGCrashPath[0]) return;
+    NSString *dir = [[NSString stringWithUTF8String:gIGCrashPath] stringByDeletingLastPathComponent];
+    NSString *p = [dir stringByAppendingPathComponent:@"ig_diag.log"];
+    int fd = open([p fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        const char *s = [line UTF8String];
+        write(fd, s, strlen(s));
+        close(fd);
+    }
 }
 
 #pragma mark - 会话读取（JSON / plist / 全量扫描）
@@ -382,12 +406,15 @@ static void IGExceptionHandler(NSException *exception) {
     } else {
         b.tintColor = [UIColor lightGrayColor];
         b.backgroundColor = [UIColor colorWithWhite:0.20 alpha:0.72];
+        // 必须带 AllowUserInteraction：否则无限循环动画期间 UIKit 默认禁用
+        // 视图交互，按钮在呼吸闪烁时完全点不动（这正是点不开日志页的根因）。
         [UIView animateWithDuration:0.9
                               delay:0.0
                             options:UIViewAnimationOptionCurveEaseInOut |
                                     UIViewAnimationOptionRepeat |
-                                    UIViewAnimationOptionAutoreverse
-                         animations:^{ b.alpha = 0.35; }
+                                    UIViewAnimationOptionAutoreverse |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:^{ b.alpha = 0.5; }
                          completion:nil];
     }
 }
@@ -445,9 +472,14 @@ static void IGExceptionHandler(NSException *exception) {
     if (img) [b setImage:img forState:UIControlStateNormal];
     else [b setTitle:@"🔑" forState:UIControlStateNormal];
     b.accessibilityLabel = @"钥匙日志";
+    b.userInteractionEnabled = YES;
     [b addTarget:self action:@selector(openLog) forControlEvents:UIControlEventTouchUpInside];
+    // 双保险：UIControl 事件若被动画吞掉，手势仍可触发。
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openLog)];
+    [b addGestureRecognizer:tap];
     [w addSubview:b];
     self.floatButton = b;
+    [self diag:@"图标已安装，绑定 openLog"];
     [self placeButtonInScene:scene];
     [self applyButtonAppearance];
     w.hidden = NO;
@@ -564,34 +596,66 @@ static void IGExceptionHandler(NSException *exception) {
     return nil;
 }
 
+/// 连接状态摘要，放进 alert 标题，用户点图标立刻能看到是否连上。
+- (NSString *)statusSummary {
+    IGKeyModule *m = [IGKeyModule shared];
+    NSString *conn = (self.currentState == IGKeyStateConnected) ? @"已连接" : @"未连接";
+    NSString *key = @"?";
+    @try { key = [m hasLocalKey] ? @"有" : @"无"; } @catch (__unused NSException *e) {}
+    return [NSString stringWithFormat:@"蓝牙钥匙：%@\n本机钥匙：%@\nSDK 状态：%ld",
+            conn, key, (long)m.state];
+}
+
 - (void)openLog {
+    [self diag:@">>> openLog 被调用"];
     [self appendLog:@"[点击] 打开日志页"];
+
+    NSString *title = [self statusSummary];
+    NSString *body = [self logText];
+    if (body.length > 1200) body = [body substringFromIndex:body.length - 1200];
+
+    // 首选：复用中文版验证过能弹的路径——浮窗自己的 rootVC 弹 Alert。
+    UIViewController *host = self.floatWindow.rootViewController;
+    if (host && !host.presentedViewController) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                                    message:body
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"刷新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            __weak typeof(self) ws = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [ws openLog];
+            });
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+        [host presentViewController:ac animated:YES completion:^{
+            [self diag:@"Alert 弹出成功（浮窗 rootVC）"];
+        }];
+        [self diag:@"已调用 present（浮窗 rootVC）"];
+        return;
+    }
+
+    // 兜底：独立窗口显示完整日志页。
+    [self diag:[NSString stringWithFormat:@"浮窗 rootVC 不可用，走独立窗口 host=%@", host ?: @"nil"]];
     if (self.logWindow && !self.logWindow.hidden) {
         [self.logWindow makeKeyAndVisible];
-        [self appendLog:@"[点击] 日志页已在显示"];
         return;
     }
     UIWindowScene *scene = [self foregroundScene];
     if (!scene) {
-        [self appendLog:@"[点击] 未找到前台场景，日志页未显示"];
+        [self diag:@"兜底失败：未找到前台场景"];
         return;
     }
-
     UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
     w.windowLevel = UIWindowLevelAlert + 2;
     w.backgroundColor = [UIColor systemBackgroundColor];
-
     IGLogViewController *logVC = [IGLogViewController new];
     logVC.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                             target:self
-                             action:@selector(closeLog)];
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeLog)];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
     w.rootViewController = nav;
-
     self.logWindow = w;
     [w makeKeyAndVisible];
-    [self appendLog:@"[点击] 日志页已显示"];
+    [self diag:@"独立日志窗口已显示"];
 }
 
 - (void)closeLog {
