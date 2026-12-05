@@ -1,0 +1,65 @@
+name: 构建注入版 CheryCar
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出构建源码
+        uses: actions/checkout@v4
+
+      - name: 从私有仓库取输入文件
+        env:
+          INPUT_TOKEN: ${{ secrets.INPUT_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${INPUT_TOKEN}@github.com/zengyou-999/cherycar-key-build.git" private-inputs
+          test -f private-inputs/inputs/cherycar.ipa
+          test -f private-inputs/inputs/frameworks.zip
+          ls -lh private-inputs/inputs/
+
+      - name: 注入车辆参数
+        env:
+          UID_VAL: ${{ secrets.IG_USER_ID }}
+          BLE_VAL: ${{ secrets.IG_BLE_ID }}
+          VIN_VAL: ${{ secrets.IG_VIN }}
+        run: |
+          if [ -n "$UID_VAL" ]; then
+            sed -i "" "s/#define IG_FALLBACK_USERID  @\"[^\"]*\"/#define IG_FALLBACK_USERID  @\"$UID_VAL\"/" injection/IGKeyInject.m
+          fi
+          if [ -n "$BLE_VAL" ]; then
+            sed -i "" "s/#define IG_FALLBACK_BLEID   @\"[^\"]*\"/#define IG_FALLBACK_BLEID   @\"$BLE_VAL\"/" injection/IGKeyInject.m
+          fi
+          if [ -n "$VIN_VAL" ]; then
+            sed -i "" "s/#define IG_FALLBACK_VIN     @\"[^\"]*\"/#define IG_FALLBACK_VIN     @\"$VIN_VAL\"/" injection/IGKeyInject.m
+          fi
+
+      - name: 安装 optool
+        run: brew install optool
+
+      - name: 编译并注入
+        env:
+          IG_KEY_MODULE_SRC: ${{ github.workspace }}/module
+          IG_INJECT_SRC: ${{ github.workspace }}/injection
+        run: |
+          chmod +x scripts/build_injected_ipa.sh
+          ./scripts/build_injected_ipa.sh \
+            private-inputs/inputs/cherycar.ipa \
+            private-inputs/inputs/frameworks.zip \
+            out
+
+      - name: 回传成品到私有仓库
+        env:
+          INPUT_TOKEN: ${{ secrets.INPUT_TOKEN }}
+        run: |
+          cd private-inputs
+          git config user.name "ci-builder"
+          git config user.email "ci-builder@users.noreply.github.com"
+          mkdir -p out
+          cp ../out/cherycar_key.ipa out/cherycar_key.ipa
+          git add -f out/cherycar_key.ipa
+          git commit -m "ci: build output" || true
+          git push origin HEAD:main
