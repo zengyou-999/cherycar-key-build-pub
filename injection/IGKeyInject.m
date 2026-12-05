@@ -163,8 +163,8 @@
     self.floatWindow = w;
 
     CGFloat size = 48;
-    CGFloat x = CGRectGetWidth(w.bounds) - size - 12;
-    CGFloat y = CGRectGetHeight(w.bounds) - size - 90;
+    CGFloat x = w.bounds.size.width - size - 12;
+    CGFloat y = w.bounds.size.height - size - 90;
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.frame = CGRectMake(x, y, size, size);
     b.layer.cornerRadius = size / 2;
