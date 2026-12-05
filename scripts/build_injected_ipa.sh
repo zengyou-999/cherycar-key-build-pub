@@ -41,6 +41,35 @@ APP="$(find "$WORK/chery/Payload" -maxdepth 1 -name '*.app' | head -1)"
 [[ -n "$APP" ]] || { echo "找不到 .app" >&2; exit 1; }
 echo "    $APP"
 
+echo "==> [1.5/7] 补齐蓝牙后台模式（SDK 的 CBPeripheralManager 状态恢复必需）"
+PLIST="$APP/Info.plist"
+PB=/usr/libexec/PlistBuddy
+# UIBackgroundModes 不存在就建数组
+if ! $PB -c "Print :UIBackgroundModes" "$PLIST" >/dev/null 2>&1; then
+  $PB -c "Add :UIBackgroundModes array" "$PLIST"
+fi
+add_mode() {
+  local mode="$1"
+  # 已存在则跳过
+  local i=0 found=0
+  while true; do
+    local v
+    v=$($PB -c "Print :UIBackgroundModes:$i" "$PLIST" 2>/dev/null) || break
+    [[ "$v" == "$mode" ]] && found=1 && break
+    i=$((i+1))
+  done
+  if [[ $found -eq 0 ]]; then
+    $PB -c "Add :UIBackgroundModes:$i string $mode" "$PLIST"
+    echo "    已添加后台模式 $mode"
+  fi
+}
+add_mode bluetooth-peripheral
+add_mode bluetooth-central
+# 外设权限文案（iOS 14+ 用 Always 那个即可，这里补一个避免旧系统告警）
+if ! $PB -c "Print :NSBluetoothPeripheralUsageDescription" "$PLIST" >/dev/null 2>&1; then
+  $PB -c "Add :NSBluetoothPeripheralUsageDescription string 用于车辆数字钥匙的蓝牙通信" "$PLIST"
+fi
+
 echo "==> [2/7] 准备 IngeekDK / Ares"
 mkdir -p "$WORK/src"
 unzip -q "$SOURCE" -d "$WORK/src"
