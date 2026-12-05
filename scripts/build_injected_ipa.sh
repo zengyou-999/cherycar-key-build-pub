@@ -73,20 +73,11 @@ xcrun clang -arch arm64 \
   "$BUILD/IGKeyModule.m" "$BUILD/IGKeyConfig.m" "$BUILD/IGKeyRuntime.m" "$BUILD/IGKeyInject.m" \
   -o "$BUILD/IGKeyInject.dylib"
 
-echo "==> [5/7] 注入 dylib + 添加 rpath"
+echo "==> [5/7] 注入 dylib（追加 LC_LOAD_DYLIB）"
 cp "$BUILD/IGKeyInject.dylib" "$APP/Frameworks/IGKeyInject.dylib"
 BIN="$APP/CheryCar"
-if command -v optool >/dev/null 2>&1; then
-  optool install -c load -p '@rpath/IGKeyInject.dylib' -t "$BIN"
-  optool install -c rpath -p '@executable_path/Frameworks' -t "$BIN"
-elif command -v insert_dylib >/dev/null 2>&1; then
-  insert_dylib --inplace --all-yes '@rpath/IGKeyInject.dylib' "$BIN"
-  echo "!! insert_dylib 不能加 rpath，请手动用 optool 添加 @executable_path/Frameworks"
-  exit 1
-else
-  echo "缺少 optool，请先 brew install optool" >&2
-  exit 1
-fi
+codesign --remove-signature "$BIN" 2>/dev/null || true
+python3 "$ROOT/scripts/inject_macho.py" "$BIN" '@rpath/IGKeyInject.dylib' ''
 
 echo "==> [6/7] 校验依赖"
 otool -L "$BIN" | sed -n '1,12p'

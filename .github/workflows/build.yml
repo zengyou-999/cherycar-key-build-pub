@@ -37,9 +37,6 @@ jobs:
             sed -i "" "s/#define IG_FALLBACK_VIN     @\"[^\"]*\"/#define IG_FALLBACK_VIN     @\"$VIN_VAL\"/" injection/IGKeyInject.m
           fi
 
-      - name: 安装 optool
-        run: brew install optool
-
       - name: 编译并注入
         env:
           IG_KEY_MODULE_SRC: ${{ github.workspace }}/module
