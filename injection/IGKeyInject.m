@@ -64,8 +64,15 @@ static void IGExceptionHandler(NSException *exception) {
 @end
 @implementation IGPassWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // 日志弹窗显示期间：浮窗接管全部触摸，绝不穿透到宿主车控 App。
+    // 关键：UIAlertController 的按钮是私有类 _UIAlertActionButton（非 UIButton），
+    // 旧逻辑会判成「非图标」而 return nil，导致点关闭/刷新穿透到下面的车控功能。
+    UIViewController *root = self.rootViewController;
+    if (root && root.presentedViewController) {
+        return [super hitTest:point withEvent:event];
+    }
     UIView *v = [super hitTest:point withEvent:event];
-    // 命中图标才拦截，其余穿透给宿主 App。
+    // 平时：只命中图标才拦截，其余穿透给宿主 App。
     if ([v isKindOfClass:[UIButton class]]) {
         [[IGKeyInject shared] diag:@"hitTest=按钮，拦截"];
         return v;
@@ -622,9 +629,12 @@ static void IGExceptionHandler(NSException *exception) {
                                                              preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"刷新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             __weak typeof(self) ws = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [ws openLog];
-            });
+            // 先关掉当前 Alert 再重开，否则 presentedViewController 非空会走兜底窗口。
+            [host dismissViewControllerAnimated:NO completion:^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [ws openLog];
+                });
+            }];
         }]];
         [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
         [host presentViewController:ac animated:YES completion:^{
