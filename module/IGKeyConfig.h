@@ -1,47 +1,62 @@
 //
 //  IGKeyConfig.h
-//  从智云互联 2.0.017 里逆向出来的固定常量。
-//  这些都是「不随账号变化」的东西，直接写死在代码里，不需要登录就能有。
+//  账号 / 车辆 / SDK 接入身份参数。
+//
+//  ★ 参数来源分级（不要写死任何人的测试数据）★
+//
+//  1) 登录态（userId / mobile / appToken）——优先在运行时从本机已登录的
+//     cherycar 钥匙串 service "chery.session.v1" 读取，读不到才用下面 CI 兜底。
+//  2) 车辆（VIN / bleId）——从 cherycar 的 AppStore 或钥匙串会话里的 vin 读，
+//     bleId 从车辆数据读；读不到用 CI 兜底。
+//  3) SDK 接入身份（appId / baseUrl / apiPath / companyId）——这是"SDK 客户端是谁"
+//     的注册身份，不随账号变，无法从设备读取。必须由你用自己的接入配置通过
+//     CI Secrets 注入。下面默认值为空：空 => 模块拒绝初始化并给出明确提示，
+//     绝不会拿仓库作者或官方的常量去连你的车。
+//
+//  CI 的 build.yml 用 sed 把这些宏替换成 Secrets 里的值。
 //
 
-#import <Foundation/Foundation.h>
+#pragma mark - SDK 接入身份（必填，由你自己的 Secrets 注入，默认空）
 
-NS_ASSUME_NONNULL_BEGIN
+#ifndef IG_APP_ID
+#define IG_APP_ID        @""
+#endif
+#ifndef IG_BASE_URL
+#define IG_BASE_URL      @""
+#endif
+#ifndef IG_API_PATH
+#define IG_API_PATH      @""
+#endif
+#ifndef IG_COMPANY_ID
+#define IG_COMPANY_ID    @""
+#endif
+#ifndef IG_VEHICLE_MODEL
+#define IG_VEHICLE_MODEL @""
+#endif
 
-#pragma mark - 银基平台侧（奇瑞分配给这套 SDK 的身份）
+#pragma mark - 登录态 / 车辆兜底（优先运行时从钥匙串读，这里只是兜底）
 
-/// 银基 appId，固定值
-FOUNDATION_EXPORT NSString *const IGAppId;              // 50e936520532bed5
+#ifndef IG_FALLBACK_USERID
+#define IG_FALLBACK_USERID  @""
+#endif
+#ifndef IG_FALLBACK_MOBILE
+#define IG_FALLBACK_MOBILE  @""
+#endif
+#ifndef IG_FALLBACK_APPTOKEN
+#define IG_FALLBACK_APPTOKEN @""
+#endif
+#ifndef IG_FALLBACK_VIN
+#define IG_FALLBACK_VIN     @""
+#endif
+#ifndef IG_FALLBACK_BLEID
+#define IG_FALLBACK_BLEID   @""
+#endif
 
-/// 数字钥匙业务网关
-FOUNDATION_EXPORT NSString *const IGBaseUrl;            // https://cloudriveapp.mychery.com:5081
+#pragma mark - 钥匙串读取（运行时从已登录的 cherycar 拿，真正的来源）
 
-/// 网关路径
-FOUNDATION_EXPORT NSString *const IGServicePath;        // /DKtrans/business
-
-/// companyId：原 App 未传，SDK 内部补 0000
-FOUNDATION_EXPORT NSString *const IGCompanyId;          // 0000
-
-#pragma mark - 蓝牙侧（跟车型绑定，从车辆信息接口拿不到，但同车型固定）
-
-/// 车辆广播名前缀。艾瑞泽8/M1E 是 CHR，不是 CHERY
-FOUNDATION_EXPORT NSString *const IGBleNamePrefix;      // CHR
-
-/// iOS 端 MTU
-FOUNDATION_EXPORT const NSInteger IGBleMtuSizeIOS;      // 180
-
-/// 广播名类型 / 定位类型 / 广播类型。按原样传 1，SDK 内部会做枚举偏移转换
-FOUNDATION_EXPORT const NSInteger IGBleNameType;        // 1
-FOUNDATION_EXPORT const NSInteger IGBleLocationType;    // 1
-FOUNDATION_EXPORT const NSInteger IGBleAdvertisingType; // 1
-
-/// 激活方式（原 App setVehicleActivationType:2）
-FOUNDATION_EXPORT const NSInteger IGActivationType;     // 2
-
-/// RTC 校准类型（原 App setRtcCalibrationType:1）
-FOUNDATION_EXPORT const NSInteger IGRtcCalibrationType; // 1
-
-/// 钥匙策略（IngeekVehicleProperty.secureKeyPolicy），日志里恒为 1
-FOUNDATION_EXPORT const NSInteger IGSecureKeyPolicy;    // 1
-
-NS_ASSUME_NONNULL_END
+// cherycar 把会话存在 GenericPassword，service = chery.session.v1。
+// 会话 JSON 字段（二进制中实证）：sdkToken / asdId / dtspId / vin / phone /
+// accessToken / refreshToken / channel / platform / iccid / sn / stspId。
+#ifndef IG_KEYCHAIN_SERVICE
+#define IG_KEYCHAIN_SERVICE  @"chery.session.v1"
+#endif

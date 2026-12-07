@@ -1,10 +1,10 @@
 //
 //  IGKeyInject.h
-//  注入到 CheryCar.app 的入口：自动读登录会话，提供悬浮操作面板
+//  dylib 注入入口：+load 时在 window 上叠加一个悬浮钥匙面板。
 //
 
 #import <Foundation/Foundation.h>
 
 @interface IGKeyInject : NSObject
-+ (void)load;
++ (void)install;
 @end

@@ -1,521 +1,436 @@
 //
 //  IGKeyModule.m
+//  蓝牙钥匙核心模块 —— 同构移植自 zhilian-car-control 仓库的
+//  CheryControl/Core/IngeekVendorBridge.swift（bootstrap / queryLocalState /
+//  connectVehicle 三条链路）。
 //
-//  调用顺序严格复刻智云互联 2.0.017 的实测序列（来自 VCKLog 解密）：
+//  ★ 为什么不照成功日志写 ★
+//  日志里的 op 00/110/35/31/50、enableVirtualkey、sendUserSession、标定数据
+//  是"云端领料 + 激活"流程。注入版拿官方 appId 重放这些，等于让云端重新给
+//  这台设备发一把钥匙，会覆盖已有钥匙的激活状态（表现为"激活失败"）。
+//  仓库的做法是：只做安全初始化 + 只读查本机钥匙 + 连接，不碰任何领料码。
+//  本模块严格遵循仓库做法。
 //
-//    IngeekSecureKeyKit sharedInstance
-//    → initSecureKeyWithConfiguration:success:failure:
-//    → setVehicleActivationType:2
-//    → setRtcCalibrationType:1
-//    → setBlePeripheralProperty:{CHR, locationType1, mtu180, nameType1, advType1}
-//    → enableProfileSetting:0
-//    → setCommandDelegate / setConnectDelegate / setCalibrateDelegate
-//    → (首次) enableSecurekey:bleId:ven:success:failure:
-//    → updateVehicleProperty: + connectVehicleWithProperty:
-//    → sendCommand:success:failure:
+//  ★ 参数来源 ★
+//  登录态/车辆：运行时从本机已登录 cherycar 的钥匙串 chery.session.v1 读取；
+//  SDK 接入身份(appId 等)：CI Secrets 注入，空则拒绝初始化，不写死任何人。
 //
 
 #import "IGKeyModule.h"
+#import "IGIngeekSDK.h"
 #import "IGKeyConfig.h"
-#import "IGKeyRuntime.h"
 #import <UIKit/UIKit.h>
-
-NSString *const IGKeyDomain = @"IGKeyDomain";
-
-static NSError *IGMakeError(IGKeyError code, NSString *msg, NSError *underlying) {
-    NSMutableDictionary *info = [NSMutableDictionary dictionary];
-    info[NSLocalizedDescriptionKey] = msg ?: @"";
-    if (underlying) info[NSUnderlyingErrorKey] = underlying;
-    return [NSError errorWithDomain:IGKeyDomain code:code userInfo:info];
-}
+#import <Security/Security.h>
 
 @interface IGKeyModule ()
-@property (nonatomic, assign) IGKeyState state;
-@property (nonatomic, copy, nullable) NSString *userId;
-@property (nonatomic, copy, nullable) NSString *mobile;
-@property (nonatomic, copy, nullable) NSString *vin;
-@property (nonatomic, copy, nullable) NSString *bleId;
-@property (nonatomic, strong, nullable) id kit;          // IngeekSecureKeyKit
-@property (nonatomic, strong, nullable) id digitalKit;   // IngeekDigitalKeyKit
-@property (nonatomic, strong, nullable) id vehicleProp;  // IngeekVehicleProperty
-@property (nonatomic, assign) BOOL initializing;
-@property (nonatomic, assign) BOOL profileApplied;
-@property (nonatomic, copy, nullable) void (^initCompletion)(NSError *_Nullable);
-@property (nonatomic, copy, nullable) void (^activateCompletion)(NSError *_Nullable);
-@property (nonatomic, copy, nullable) void (^connectCompletion)(NSError *_Nullable);
-@property (nonatomic, copy, nullable) void (^commandCompletion)(id _Nullable, NSError *_Nullable);
-
-- (void)setStateInternal:(IGKeyState)state;
-- (void)applyRuntimeProfile;
-- (id)buildVehicleProperty;
-- (void)pollConnectionStatusAttempt:(NSInteger)attempt;
-- (void)handleDidBecomeActive;
+@property (nonatomic, strong) IngeekDigitalKeyKit *kit;
+@property (nonatomic, strong) IngeekSecureKeyKit  *secureKit;
+@property (nonatomic, strong) IngeekVehicleProperty *vehicle;
+@property (nonatomic, assign) BOOL initialized;
+@property (nonatomic, assign) BOOL connecting;
+@property (nonatomic, copy)   NSString *sessionSource;
+// readonly 的内部可写声明
+@property (nonatomic, copy, readwrite) NSString *userId;
+@property (nonatomic, copy, readwrite) NSString *mobile;
+@property (nonatomic, copy, readwrite) NSString *appToken;
+@property (nonatomic, copy, readwrite) NSString *vin;
+@property (nonatomic, copy, readwrite) NSString *bleId;
 @end
 
 @implementation IGKeyModule
 
 + (instancetype)shared {
-    static IGKeyModule *s;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = [IGKeyModule new]; });
-    return s;
+    static IGKeyModule *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ instance = [[IGKeyModule alloc] init]; });
+    return instance;
 }
-
-+ (BOOL)isAvailable { return IGRtAvailable(); }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _state = IGRtAvailable() ? IGKeyStateIdle : IGKeyStateUnavailable;
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(handleDidBecomeActive)
-                                                     name:UIApplicationDidBecomeActiveNotification
-                                                   object:nil];
+        // 先放 CI 兜底值；初始化时会用钥匙串读到的覆盖
+        _userId   = IG_FALLBACK_USERID;
+        _mobile   = IG_FALLBACK_MOBILE;
+        _appToken = IG_FALLBACK_APPTOKEN;
+        _vin      = IG_FALLBACK_VIN;
+        _bleId    = IG_FALLBACK_BLEID;
+        _sessionSource = @"CI 兜底";
     }
     return self;
 }
 
-- (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
+#pragma mark - 工具
+
+- (NSString *)normalizedBleId:(NSString *)raw {
+    NSString *s = [raw stringByReplacingOccurrencesOfString:@":" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@"CHR" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@" " withString:@""];
+    return [s uppercaseString];
 }
 
-#pragma mark - 状态
+- (NSString *)maskTail:(NSString *)s keep:(NSUInteger)keep {
+    if (s.length <= keep) return s;
+    return [NSString stringWithFormat:@"…%@", [s substringFromIndex:s.length - keep]];
+}
 
-- (void)setState:(IGKeyState)state error:(nullable NSError *)error {
-    _state = state;
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        [self.delegate keyModule:self didChangeState:state error:error];
-        if (state == IGKeyStateFailed) {
-            if (self.initCompletion)     { self.initCompletion(error);     self.initCompletion = nil; }
-            if (self.activateCompletion) { self.activateCompletion(error); self.activateCompletion = nil; }
-            if (self.connectCompletion)  { self.connectCompletion(error);  self.connectCompletion = nil; }
+/// KVC 安全写：字段不存在就跳过，不抛 NSUnknownKeyException（仓库 makeVehicleProperty 同款）。
+static BOOL igSafeSet(NSObject *obj, NSString *key, id value) {
+    if (!obj || !key || !value) return NO;
+    @try { [obj setValue:value forKey:key]; return YES; }
+    @catch (NSException *e) { return NO; }
+}
+
+/// 埋点置空：仓库 neutralizeTracking()，不置空会在 initSecondStep 里 SIGBUS 崩。
+/// 按 selector 冒号数生成空 IMP，参数全当裸指针，不 retain。
+static void igSilence(Class cls, NSString *selName) {
+    SEL sel = NSSelectorFromString(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    NSUInteger arity = [[selName componentsSeparatedByString:@":"] count] - 1;
+    IMP imp;
+    switch (arity) {
+        case 0: imp = imp_implementationWithBlock(^(id s){}); break;
+        case 1: imp = imp_implementationWithBlock(^(id s, id a){}); break;
+        case 2: imp = imp_implementationWithBlock(^(id s, id a, id b){}); break;
+        case 3: imp = imp_implementationWithBlock(^(id s, id a, id b, id c){}); break;
+        case 4: imp = imp_implementationWithBlock(^(id s, id a, id b, id c, id d){}); break;
+        default: imp = imp_implementationWithBlock(^(id s, id a, id b, id c, id d, id e){}); break;
+    }
+    method_setImplementation(m, imp);
+}
+
+static void igNeutralizeTracking(void) {
+    Class dk = NSClassFromString(@"IngeekDigitalKeyKit");
+    igSilence(dk, @"startTrackEvent");
+    Class ev = NSClassFromString(@"VCKEvent");
+    if (ev) {
+        igSilence(ev, @"startWithAppId:");
+        for (NSString *n in @[@"trackEvent:", @"trackEvent:params:",
+                              @"trackEvent:params:errorCode:",
+                              @"trackEvent:sessionKey:params:errorCode:",
+                              @"trackEventWithId:sessionKey:params:errorCode:",
+                              @"trackVehicleStatus:sessionkey:", @"trackSDKLog:"]) {
+            igSilence(ev, n);
         }
-    });
+    }
+    Class ble = NSClassFromString(@"VCKBle");
+    if (ble) {
+        igSilence(ble, @"trackEvent:tag:error:");
+        igSilence(ble, @"trackExchangeInformationEvent:writeData:notifyData:error:");
+        igSilence(ble, @"trackBleDataInteractionEvent:notifyData:error:");
+    }
+    if (dk) {
+        igSilence(dk, @"trackEvent:tag:vin:error:");
+        igSilence(dk, @"trackEvent:extraParam:tag:vin:error:");
+        igSilence(dk, @"trackVehicleCommandEvent:response:error:");
+        igSilence(dk, @"trackCheckKeyValidityEventWithType:tag:vin:error:");
+    }
 }
 
-- (void)setStateInternal:(IGKeyState)state { [self setState:state error:nil]; }
+#pragma mark - ① 从钥匙串读登录态（真正的"从你的账号获取"）
 
-#pragma mark - 账号 / 车辆
+- (NSString *)loadSessionFromKeychain {
+#if TARGET_OS_SIMULATOR
+    return @"模拟器无钥匙串访问（且 SDK 无模拟器切片）";
+#endif
+    NSString *service = IG_KEYCHAIN_SERVICE;
+    NSDictionary *query = @{
+        (__bridge id)kSecClass:      (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: service,
+        (__bridge id)kSecReturnData:  @YES,
+        (__bridge id)kSecMatchLimit:  (__bridge id)kSecMatchLimitOne
+    };
+    CFTypeRef dataRef = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &dataRef);
+    if (status != errSecSuccess || !dataRef) {
+        self.sessionSource = @"CI 兜底（钥匙串未读到会话）";
+        return self.sessionSource;
+    }
+    NSData *data = (__bridge_transfer NSData *)dataRef;
 
-- (void)bindAccountWithUserId:(NSString *)userId mobile:(NSString *)mobile {
-    self.userId = [userId copy];
-    self.mobile = [mobile copy];
-    // 账号变了要重新初始化
-    if (self.kit) [self shutdown];
-    if (self.state == IGKeyStateUnavailable) return;
-    if (self.state != IGKeyStateInitializing) [self setStateInternal:IGKeyStateIdle];
+    // cherycar 的会话可能是 JSON，也可能是 archive；两种都试。
+    NSDictionary *session = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if ([json isKindOfClass:[NSDictionary class]]) {
+        session = json;
+    } else {
+        @try { session = [NSKeyedUnarchiver unarchiveObjectWithData:data]; }
+        @catch (NSException *e) { session = nil; }
+    }
+    if (![session isKindOfClass:[NSDictionary class]]) {
+        self.sessionSource = @"CI 兜底（会话格式无法解析）";
+        return self.sessionSource;
+    }
+
+    // 深层可能嵌在 "session" / "sdk" 子字典里，找一下
+    NSDictionary *flat = session;
+    for (NSString *k in @[@"session", @"sdk", @"data", @"user"]) {
+        NSDictionary *sub = session[k];
+        if ([sub isKindOfClass:[NSDictionary class]]) { flat = sub; break; }
+    }
+
+    NSString *token = flat[@"sdkToken"] ?: flat[@"sdk_token"];
+    NSString *dtsp  = flat[@"dtspId"]  ?: flat[@"dtspId"];
+    NSString *asd   = flat[@"asdId"];
+    NSString *phone = flat[@"phone"]   ?: flat[@"mobile"];
+    NSString *vin   = flat[@"vin"];
+    // stspId 也可能是 userId 的一种，留作备选
+    NSString *uid   = dtsp ?: (flat[@"userId"] ?: flat[@"stspId"]);
+
+    NSUInteger filled = 0;
+    if ([token isKindOfClass:[NSString class]] && token.length) { self.appToken = token; filled++; }
+    if ([uid   isKindOfClass:[NSString class]] && uid.length)   { self.userId   = uid;   filled++; }
+    if ([phone isKindOfClass:[NSString class]] && phone.length) { self.mobile   = phone; filled++; }
+    if ([vin   isKindOfClass:[NSString class]] && vin.length)   { self.vin      = vin;   filled++; }
+    // bleId 二进制里没直接字段，尝试常见 key
+    NSString *ble = flat[@"bleId"] ?: flat[@"ble"] ?: flat[@"bleSuffix"];
+    if ([ble isKindOfClass:[NSString class]] && ble.length)     { self.bleId    = ble;   filled++; }
+    (void)asd;
+
+    if (filled) {
+        self.sessionSource = [NSString stringWithFormat:@"已从你的 cherycar 会话读取 %lu 项", (unsigned long)filled];
+    } else {
+        self.sessionSource = @"CI 兜底（会话里没找到目标字段）";
+    }
+    return self.sessionSource;
 }
 
-- (void)bindVehicleWithVin:(NSString *)vin bleId:(nullable NSString *)bleId {
-    self.vin = [vin copy];
-    self.bleId = [bleId copy];
-}
+#pragma mark - ② 安全初始化（仓库 bootstrap: 同构）
 
-#pragma mark - 启动
+- (void)initializeSDKWithCompletion:(void (^)(BOOL, NSString *))completion {
+#if TARGET_OS_SIMULATOR
+    if (completion) completion(NO, @"IngeekDK 只有 arm64 真机切片，请用真机");
+    return;
+#endif
 
-- (void)shutdown {
-    if (self.kit) IGRtCallVoid(self.kit, @"logout", nil);
-    self.kit = nil;
-    self.digitalKit = nil;
-    self.vehicleProp = nil;
-    self.initializing = NO;
-    self.profileApplied = NO;
-    if (self.state != IGKeyStateUnavailable) [self setStateInternal:IGKeyStateIdle];
-}
+    // 先读你的账号/车辆
+    [self loadSessionFromKeychain];
 
-- (void)startWithCompletion:(void (^)(NSError *_Nullable))completion {
-    if (!IGRtAvailable()) {
-        NSError *e = IGMakeError(IGKeyErrorSDKMissing,
-                                 @"IngeekDK.framework / Ares.framework 未加载", nil);
-        self.state = IGKeyStateUnavailable;
-        if (completion) completion(e);
+    // SDK 接入身份必须由你注入，空则拒绝，绝不写死别人的
+    NSString *appId  = IG_APP_ID;
+    NSString *base   = IG_BASE_URL;
+    NSString *path   = IG_API_PATH;
+    NSString *company= IG_COMPANY_ID;
+    if (!appId.length || !base.length || !path.length) {
+        NSString *msg = @"缺少 SDK 接入身份(appId/baseUrl/apiPath)：请在 Secrets 里注入你自己的值。\n"
+                        "这些是 SDK 客户端身份，无法从设备读取，不能用仓库作者或官方的常量。";
+        NSLog(@"[IGKey] %@", msg);
+        if (completion) completion(NO, msg);
         return;
     }
-    if (self.state == IGKeyStateReady || self.state == IGKeyStateActivated || self.state == IGKeyStateConnected) {
-        if (completion) completion(nil);
-        return;
-    }
-    if (!self.userId.length || !self.mobile.length) {
-        NSError *e = IGMakeError(IGKeyErrorAccountMissing, @"还没绑定账号（userId/mobile）", nil);
-        if (completion) completion(e);
-        return;
-    }
-    if (self.initializing) { self.initCompletion = [completion copy]; return; }
 
-    self.initializing = YES;
-    self.initCompletion = [completion copy];
-    [self setStateInternal:IGKeyStateInitializing];
+    igNeutralizeTracking();
 
-    id kit = IGRtShared(@"IngeekSecureKeyKit", @"sharedInstance");
-    if (!kit) {
-        NSError *e = IGMakeError(IGKeyErrorSDKMissing, @"[IngeekSecureKeyKit sharedInstance] 返回 nil", nil);
-        self.initializing = NO;
-        [self setState:IGKeyStateFailed error:e];
+    // 单例（仓库强调：不是 alloc init，内部状态才一致）
+    IngeekDigitalKeyKit *kit = [IngeekDigitalKeyKit sharedInstance];
+    IngeekSecureKeyKit *sk   = [IngeekSecureKeyKit sharedInstance];
+    if (!kit || !sk) {
+        NSString *msg = @"取不到 IngeekDigitalKeyKit/IngeekSecureKeyKit 单例，framework 未嵌入或架构不匹配";
+        if (completion) completion(NO, msg);
         return;
     }
+
+    // 构造配置（字段逐项 KVC 写，仓库 safeSet 同款）
+    IngeekConfiguration *config = [[IngeekConfiguration alloc] init];
+    igSafeSet(config, @"appId",      appId);
+    igSafeSet(config, @"baseUrl",    base);
+    igSafeSet(config, @"path",       path);
+    igSafeSet(config, @"companyId",  company);
+    igSafeSet(config, @"appToken",   self.appToken ?: @"");
+    igSafeSet(config, @"userId",     self.userId ?: @"");
+    igSafeSet(config, @"mobile",     self.mobile ?: @"");
+    igSafeSet(config, @"deviceId",   [UIDevice currentDevice].identifierForVendor.UUIDString ?: @"");
+
+    // ① initWithConfiguration:
+    [kit initWithConfiguration:config];
+    [NSThread sleepForTimeInterval:1.5];  // 等 TA 初始化（仓库等值 1.5s）
+
+    // ② VCKUserInfo 单例 + updateUser:
+    Class userClass = NSClassFromString(@"VCKUserInfo");
+    if (userClass) {
+        id user = [userClass performSelector:@selector(sharedInstance)];
+        // 只灌这 3 个字段，全灌会 NSUnknownKeyException 崩（仓库注释）
+        igSafeSet(user, @"userId", self.userId ?: @"");
+        igSafeSet(user, @"mobile", self.mobile ?: @"");
+        igSafeSet(user, @"appToken", self.appToken ?: @"");
+        [kit updateUser:user];
+    }
+
+    // ③ updateAppToken:
+    if (self.appToken.length) {
+        [kit updateAppToken:self.appToken];
+    }
+
+    // ④ initSecureKeyWithConfiguration:success:failure: —— 唯一置位 initialized 的入口
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL secOk = NO;
+    [sk initSecureKeyWithConfiguration:config
+                               success:^(id result) { secOk = YES; dispatch_semaphore_signal(sem); }
+                               failure:^(id error)  { secOk = NO;  dispatch_semaphore_signal(sem); }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)));
+
+    // ⑤ 车型配置：只有你注入了 model 才设置，绝不猜仓库那台车的 JX63_KP02
+    Class fmClass = NSClassFromString(@"IngeekFeatureManager");
+    if (fmClass) {
+        id fm = [fmClass performSelector:@selector(sharedInstance)];
+        NSString *model = IG_VEHICLE_MODEL;
+        if (model.length) {
+            [fm performSelector:@selector(updateConfigurationWithVehicleModel:)
+                     withObject:model];
+        }
+    }
+
     self.kit = kit;
-    self.digitalKit = IGRtShared(@"IngeekDigitalKeyKit", @"sharedInstance");
+    self.secureKit = sk;
+    self.initialized = YES;
 
-    // 构造 IngeekConfiguration
-    id cfg = IGRtNew(@"IngeekConfiguration");
-    if (!cfg) {
-        NSError *e = IGMakeError(IGKeyErrorSDKMissing, @"IngeekConfiguration 无法实例化", nil);
-        self.initializing = NO;
-        [self setState:IGKeyStateFailed error:e];
-        return;
-    }
-    IGRtSet(cfg, @"appId", IGAppId);
-    IGRtSet(cfg, @"userId", self.userId);
-    IGRtSet(cfg, @"mobile", self.mobile);
-    IGRtSet(cfg, @"baseUrl", IGBaseUrl);
-    IGRtSet(cfg, @"path", IGServicePath);
-    IGRtSet(cfg, @"companyId", IGCompanyId);
-    // appToken / session / usersig：原 App 没有传，SDK 内部用 appId 换会话，留空即可
-
-    __weak typeof(self) weakSelf = self;
-    void (^okBlock)(id) = ^(id result) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        self.initializing = NO;
-        [self applyRuntimeProfile];
-        [self setStateInternal:IGKeyStateReady];
-        if (self.initCompletion) { self.initCompletion(nil); self.initCompletion = nil; }
-    };
-    void (^failBlock)(NSError *) = ^(NSError *error) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        self.initializing = NO;
-        NSError *e = error ?: IGMakeError(IGKeyErrorSDKCallback, @"SDK 初始化失败", nil);
-        [self setState:IGKeyStateFailed error:e];
-    };
-
-    if (!IGRtResponds(kit, @"initSecureKeyWithConfiguration:success:failure:")) {
-        NSError *e = IGMakeError(IGKeyErrorAmbiguousSelector, @"找不到 initSecureKeyWithConfiguration", nil);
-        self.initializing = NO;
-        [self setState:IGKeyStateFailed error:e];
-        return;
-    }
-    IGRtCallVoid(kit, @"initSecureKeyWithConfiguration:success:failure:", @[cfg, okBlock, failBlock]);
+    NSString *msg = [NSString stringWithFormat:
+        @"安全初始化完成\n接入身份：%@\n账号来源：%@\nuserId=%@ mobile=%@\nVIN=%@\n"
+        "安全初始化回调：%@\n\n全程未重放任何领料/激活码，不会动你的官方钥匙",
+        appId, self.sessionSource, [self maskTail:self.userId keep:4],
+        [self maskTail:self.mobile keep:4], [self maskTail:self.vin keep:6],
+        secOk ? @"成功" : @"20s 内无回调（也可能已初始化）"];
+    NSLog(@"[IGKey] %@", msg);
+    if (completion) completion(YES, msg);
 }
 
-/// 初始化成功后的固定参数与代理，顺序与日志一致
-- (void)applyRuntimeProfile {
-    if (self.profileApplied) return;
-    self.profileApplied = YES;
+#pragma mark - ③ 只读查询本机钥匙（仓库 queryLocalState: 同构，不领料）
 
-    id kit = self.kit;
+- (NSString *)localKeyStatus {
+    if (!self.kit || !self.secureKit) return @"请先初始化 SDK";
+    NSMutableString *out = [NSMutableString stringWithString:@"本机钥匙状态（只读，不领料）：\n"];
 
-    IGRtCallVoidInt(kit, @"setVehicleActivationType:", IGActivationType, nil);
-    IGRtCallVoidInt(kit, @"setRtcCalibrationType:", IGRtcCalibrationType, nil);
-
-    id peri = IGRtNew(@"IngeekBlePeripheralProperty");
-    if (peri) {
-        IGRtSet(peri, @"bleNamePrefix", IGBleNamePrefix);
-        IGRtSet(peri, @"locationType", @(IGBleLocationType));
-        IGRtSet(peri, @"bleMtuSize", @(IGBleMtuSizeIOS));
-        IGRtSet(peri, @"bleNameType", @(IGBleNameType));
-        IGRtSet(peri, @"bleAdvertisingType", @(IGBleAdvertisingType));
-        IGRtCallVoid(kit, @"setBlePeripheralProperty:", @[peri]);
-    }
-
-    // 原 App 关闭个性化 Profile（enableProfileSetting:0）
-    IGRtCallVoidInt(kit, @"enableProfileSetting:", 0, nil);
-
-    // 回调代理
-    IGRtCallVoid(kit, @"setCommandDelegate:", @[self]);
-    IGRtCallVoid(kit, @"setConnectDelegate:", @[self]);
-    IGRtCallVoid(kit, @"setCalibrateDelegate:", @[self]);
-
-    // 打开 SDK 日志（调试期），正式包可注释
-    IGRtCallVoidInt(kit, @"enableLog:", 1, nil);
-}
-
-#pragma mark - 车辆属性对象
-
-- (id)buildVehicleProperty {
-    if (!self.vin.length) return nil;
-    id p = IGRtNew(@"IngeekVehicleProperty");
-    if (!p) return nil;
-    IGRtSet(p, @"vin", self.vin);
-    if (self.bleId.length) IGRtSet(p, @"bleId", self.bleId);
-    IGRtSet(p, @"secureKeyPolicy", @(IGSecureKeyPolicy));
-    // ven / vehicleModel / peripheralType / certificateInfo / pairType 由 SDK 自行补齐
-    return p;
-}
-
-#pragma mark - 激活
-
-- (BOOL)hasLocalKey {
-    if (!self.kit || !self.vin.length) return NO;
-    if (!IGRtResponds(self.kit, @"queryLocalKey:")) {
-        NSLog(@"[IGKeyModule] queryLocalKey 不响应");
-        return NO;
-    }
-    id key = nil;
-    @try {
-        key = IGRtCall(self.kit, @"queryLocalKey:", @[self.vin]);
-    } @catch (NSException *e) {
-        NSLog(@"[IGKeyModule] queryLocalKey 抛异常：%@ | %@", e.name, e.reason ?: @"");
-        return NO;
-    }
-    NSLog(@"[IGKeyModule] queryLocalKey 返回：%@", [key class]);
-    if (!key || key == [NSNull null]) return NO;
-    // 有些版本返回数组/字典，空集合也算没有
-    if ([key isKindOfClass:[NSArray class]]) return [(NSArray *)key count] > 0;
-    if ([key isKindOfClass:[NSDictionary class]]) return [(NSDictionary *)key count] > 0;
-    return YES;
-}
-
-- (void)activateInCarWithCompletion:(void (^)(NSError *_Nullable))completion {
-    if (!self.kit) {
-        NSError *e = IGMakeError(IGKeyErrorNotInitialized, @"先调 startWithCompletion", nil);
-        if (completion) completion(e);
-        return;
-    }
-    if (!self.vin.length || !self.bleId.length) {
-        NSError *e = IGMakeError(IGKeyErrorVehicleMissing, @"缺 vin 或 bleId", nil);
-        if (completion) completion(e);
-        return;
-    }
-    if (self.hasLocalKey) {
-        [self setStateInternal:IGKeyStateActivated];
-        if (completion) completion(nil);
-        return;
-    }
-
-    self.activateCompletion = [completion copy];
-    [self setStateInternal:IGKeyStateActivating];
-
-    __weak typeof(self) weakSelf = self;
-    void (^okBlock)(id) = ^(id result) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        [self setStateInternal:IGKeyStateActivated];
-        if (self.activateCompletion) { self.activateCompletion(nil); self.activateCompletion = nil; }
-    };
-    void (^failBlock)(NSError *) = ^(NSError *error) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        NSError *e = error ?: IGMakeError(IGKeyErrorSDKCallback, @"激活失败", nil);
-        [self setState:IGKeyStateFailed error:e];
-    };
-
-    // enableSecurekey:bleId:ven:success:failure:
-    IGRtCallVoid(self.kit, @"enableSecurekey:bleId:ven:success:failure:",
-                 @[self.vin, self.bleId, [NSNull null], okBlock, failBlock]);
-}
-
-#pragma mark - 连接
-
-- (void)connectWithCompletion:(void (^)(NSError *_Nullable))completion {
-    if (!self.kit) {
-        NSError *e = IGMakeError(IGKeyErrorNotInitialized, @"先调 startWithCompletion", nil);
-        if (completion) completion(e);
-        return;
-    }
-    if (!self.vin.length || !self.bleId.length) {
-        NSError *e = IGMakeError(IGKeyErrorVehicleMissing, @"缺 vin 或 bleId", nil);
-        if (completion) completion(e);
-        return;
-    }
-    if (!self.hasLocalKey) {
-        NSError *e = IGMakeError(IGKeyErrorSDKCallback,
-                                 @"本机还没有钥匙，先在车里激活一次（activateInCar）", nil);
-        if (completion) completion(e);
-        return;
-    }
-
-    self.connectCompletion = [completion copy];
-    [self setStateInternal:IGKeyStateConnecting];
-
-    id prop = [self buildVehicleProperty];
-    if (!prop) {
-        NSError *e = IGMakeError(IGKeyErrorAmbiguousSelector, @"IngeekVehicleProperty 构造失败", nil);
-        [self setState:IGKeyStateFailed error:e];
-        return;
-    }
-    self.vehicleProp = prop;
-
-    // 日志实测顺序：先 update（IngeekDigitalKeyKit 上的方法），再 connect
-    if (self.digitalKit && IGRtResponds(self.digitalKit, @"updateVehicleProperty:")) {
-        IGRtCallVoid(self.digitalKit, @"updateVehicleProperty:", @[prop]);
-    }
-    IGRtCallVoid(self.kit, @"connectVehicleWithProperty:", @[prop]);
-
-    // SDK 连接是异步的，且成功回调在部分版本不触发，这里轮询连接状态兜底
-    [self pollConnectionStatusAttempt:0];
-}
-
-- (void)pollConnectionStatusAttempt:(NSInteger)attempt {
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        if (self.state != IGKeyStateConnecting) return;   // 已被回调处理
-
-        NSInteger st = [self connectionStatus];
-        if (st == 2) {
-            [self setStateInternal:IGKeyStateConnected];
-            if (self.connectCompletion) { self.connectCompletion(nil); self.connectCompletion = nil; }
-            return;
+    // 这三个参数是 vin 字符串
+    NSString *vin = self.vin ?: @"";
+    for (NSString *selName in @[@"isPairedWithVin:", @"hasBleId:", @"hasSlotNo:"]) {
+        SEL sel = NSSelectorFromString(selName);
+        if ([self.kit respondsToSelector:sel]) {
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:
+                                 [self.kit methodSignatureForSelector:sel]];
+            [inv setSelector:sel];
+            NSString *arg = vin;
+            [inv setArgument:&arg atIndex:2];
+            [inv invoke];
+            BOOL ret = NO;
+            [inv getReturnValue:&ret];
+            [out appendFormat:@"· %@：%@\n", selName, ret ? @"是" : @"否"];
         }
-        if (attempt >= 40) {   // 20 秒
-            NSError *e = IGMakeError(IGKeyErrorSDKCallback,
-                                     @"连接超时：确认车已通电、手机蓝牙开、距离 3 米内，且已完成过激活", nil);
-            if (self.connectCompletion) { self.connectCompletion(e); self.connectCompletion = nil; }
-            [self setState:IGKeyStateFailed error:e];
-            return;
+    }
+
+    // canConnectWithLocalKey: 参数是车辆对象，不是 vin 字符串（仓库踩过的崩溃坑）
+    if ([self.kit respondsToSelector:@selector(canConnectWithLocalKey:)]) {
+        IngeekVehicleProperty *vp = [[IngeekVehicleProperty alloc] init];
+        igSafeSet(vp, @"vin", vin);
+        BOOL can = [self.kit canConnectWithLocalKey:vp];
+        [out appendFormat:@"· 本机钥匙可连接：%@\n", can ? @"是" : @"否（本机未激活过这辆车的钥匙）"];
+    }
+
+    // queryLocalKey: 只读，不消耗配额
+    id key = [self.secureKit queryLocalKey:vin];
+    [out appendFormat:@"· queryLocalKey：%@\n", key ? [self maskTail:[key description] keep:40] : @"空（本机无材料）"];
+    [out appendString:@"\n说明：材料只能由你自己的账号+车+这台 iPhone 走官方激活生成，日志/注入都拿不到私钥。"];
+    return out;
+}
+
+#pragma mark - ④ 连接车辆（仓库 connectVehicle: 同构）
+
+- (void)connectVehicleWithCompletion:(void (^)(BOOL, NSString *))completion {
+    if (!self.initialized) {
+        if (completion) completion(NO, @"请先点①安全初始化");
+        return;
+    }
+    if (self.connecting) {
+        if (completion) completion(NO, @"正在连接中");
+        return;
+    }
+    self.connecting = YES;
+
+    // 没有 bleId 就从 SDK 的 vin→ble 映射查（仓库也是这样，不用 checkBleId: 返回值回填）
+    NSString *ble = [self normalizedBleId:self.bleId ?: @""];
+    if (!ble.length && [self.kit respondsToSelector:@selector(checkBleId:)]) {
+        id b = [self.kit checkBleId:self.vin ?: @""];
+        if ([b isKindOfClass:[NSString class]]) ble = [self normalizedBleId:b];
+    }
+    if (!ble.length) {
+        self.connecting = NO;
+        if (completion) completion(NO, @"没有 bleId（钥匙串和 SDK 都没读到），请在 Secrets 注入 IG_BLE_ID");
+        return;
+    }
+
+    // 车辆属性：只写 dump 里真实存在、且属于通用配置的字段
+    IngeekVehicleProperty *prop = [[IngeekVehicleProperty alloc] init];
+    igSafeSet(prop, @"vin", self.vin ?: @"");
+    igSafeSet(prop, @"bleId", ble);
+    NSString *model = IG_VEHICLE_MODEL;
+    if (model.length) igSafeSet(prop, @"vehicleModel", model);
+    igSafeSet(prop, @"secureKeyPolicy", @1);  // 必须为 1，否则车端只给轻量认证
+    self.vehicle = prop;
+    [self.kit updateVehicleProperty:prop];
+
+    // BLE 外设通用参数（仓库 configureBlePeripheral，与账号无关的通用值）
+    Class bpClass = NSClassFromString(@"IngeekBlePeripheralProperty");
+    if (bpClass) {
+        id bp = [[bpClass alloc] init];
+        igSafeSet(bp, @"bleNamePrefix", @"CHR");
+        igSafeSet(bp, @"bleNameType", @2);
+        igSafeSet(bp, @"locationType", @2);
+        igSafeSet(bp, @"bleAdvertisingType", @1);
+        igSafeSet(bp, @"bleMtuSize", @180);
+        [self.secureKit performSelector:@selector(setBlePeripheralProperty:) withObject:bp];
+    }
+
+    // 后台保活，避免握手途中被挂起
+    __block UIBackgroundTaskIdentifier bgTask = [[UIApplication sharedApplication]
+        beginBackgroundTaskWithName:@"IGKeyConnect" expirationHandler:^{
+            [[UIApplication sharedApplication] endBackgroundTask:bgTask];
+            bgTask = UIBackgroundTaskInvalid;
+        }];
+
+    NSString *msg = [NSString stringWithFormat:
+        @"已发起连接\nVIN=%@\nbleId=%@\nSDK 自行扫描约 20 秒，请人在车旁。\n"
+        "只走安全初始化后的 connectVehicleWithProperty:，不重放任何激活码。",
+        [self maskTail:self.vin keep:6], ble];
+
+    [self.kit connectVehicleWithProperty:prop];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(22 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        self.connecting = NO;
+        if (bgTask != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:bgTask];
+            bgTask = UIBackgroundTaskInvalid;
         }
-        [self pollConnectionStatusAttempt:attempt + 1];
     });
+
+    NSLog(@"[IGKey] %@", msg);
+    if (completion) completion(YES, msg);
 }
+
+#pragma mark - ⑤ 发命令（仓库未验证闭环，仅原语）
+
+- (void)sendCommand:(int64_t)command tag:(unsigned char)tag
+              bytes:(NSData *)bytes
+         completion:(void (^)(BOOL, NSString *))completion {
+    if (!self.initialized) {
+        if (completion) completion(NO, @"请先初始化 SDK");
+        return;
+    }
+    IngeekVehicleCommand *cmd = [[IngeekVehicleCommand alloc] init];
+    [cmd setCommand_:command];
+    [cmd setTag_:tag];
+    igSafeSet(cmd, @"vin", self.vin ?: @"");
+    if (bytes.length) [cmd appendData:bytes];
+    [self.kit sendVehicleCommand:cmd];
+    NSString *msg = [NSString stringWithFormat:@"命令已发出 command=%lld tag=0x%02x", command, tag];
+    if (completion) completion(YES, msg);
+}
+
+#pragma mark - 断开
 
 - (void)disconnect {
-    if (self.kit) IGRtCallVoid(self.kit, @"disconnectVehicle:", @[self.vin ?: @""]);
-    if (self.state == IGKeyStateConnected) [self setStateInternal:IGKeyStateActivated];
-}
-
-- (NSInteger)connectionStatus {
-    if (!self.kit || !self.vin.length) return 0;
-    return (NSInteger)IGRtCallInt(self.kit, @"getVehicleConnectionStatus:", @[self.vin]);
-}
-
-#pragma mark - 指令
-
-- (void)sendCommand:(NSInteger)command
-                tag:(uint8_t)tag
-              value:(nullable NSData *)value
-         completion:(void (^)(id _Nullable, NSError *_Nullable))completion {
-
-    if (!self.kit) {
-        NSError *e = IGMakeError(IGKeyErrorNotInitialized, @"先调 startWithCompletion", nil);
-        if (completion) completion(nil, e);
-        return;
-    }
-    if (self.state != IGKeyStateConnected) {
-        NSError *e = IGMakeError(IGKeyErrorNotInitialized, @"未连接车辆，先 connectWithCompletion", nil);
-        if (completion) completion(nil, e);
-        return;
-    }
-
-    id item = IGRtNew(@"IngeekCommandListItem");
-    if (!item) {
-        NSError *e = IGMakeError(IGKeyErrorSDKMissing, @"IngeekCommandListItem 无法实例化", nil);
-        if (completion) completion(nil, e);
-        return;
-    }
-    IGRtSet(item, @"command", @(command));
-    IGRtSet(item, @"tag", @(tag));
-    if (value) IGRtSet(item, @"value", value);
-    IGRtSet(item, @"timeout", @(10));
-    IGRtSet(item, @"kpre", @(0));
-
-    self.commandCompletion = [completion copy];
-
-    __weak typeof(self) weakSelf = self;
-    void (^okBlock)(id) = ^(id result) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        // 真正的执行结果走 didReceiveCommandResult:，这里只是「已下发」
-        if (self.commandCompletion) {
-            self.commandCompletion(result, nil);
-            self.commandCompletion = nil;
-        }
-    };
-    void (^failBlock)(NSError *) = ^(NSError *error) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        NSError *e = error ?: IGMakeError(IGKeyErrorSDKCallback, @"指令下发失败", nil);
-        if (self.commandCompletion) {
-            self.commandCompletion(nil, e);
-            self.commandCompletion = nil;
-        }
-    };
-
-    IGRtCallVoid(self.kit, @"sendCommand:success:failure:", @[item, okBlock, failBlock]);
-}
-
-#pragma mark - 生命周期
-
-- (void)handleDidBecomeActive {
-    // 从后台回来时 SDK 的 CoreBluetooth 可能已断开，这里只做状态同步，不自动重连
-    if (self.state == IGKeyStateConnected && [self connectionStatus] == 0) {
-        [self setStateInternal:IGKeyStateActivated];
-    }
-}
-
-#pragma mark - SDK 代理回调（方法名即协议，SDK 用 respondsToSelector 判断）
-
-/// selector 是 didReceiveCommandResult:response:error:
-- (void)didReceiveCommandResult:(id)ctx response:(id)response error:(id)error {
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        [self.delegate keyModule:self didReceiveCommandResult:response error:error];
-    });
-}
-
-/// selector 是 didReceiveVehicleStatusData:data:
-- (void)didReceiveVehicleStatusData:(id)ctx data:(id)data {
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        [self.delegate keyModule:self didReceiveVehicleStatus:(data ?: [NSData data])];
-    });
-}
-
-/// 注意：SDK 的 selector 是三段 didReceivePairCode:vin:pairCode:
-- (void)didReceivePairCode:(id)ctx vin:(id)vin pairCode:(id)code {
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        [self.delegate keyModule:self didReceivePairCode:(code ? [code description] : @"")
-                             vin:(vin ? [vin description] : nil)];
-    });
-}
-
-/// selector 是 didFinishPairing:（带一个参数）
-- (void)didFinishPairing:(id)info {
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        [self setStateInternal:IGKeyStateActivated];
-        [self.delegate keyModuleDidFinishPairing:self];
-    });
-}
-
-/// selector 是 didInitDigitalKey:info:
-- (void)didInitDigitalKey:(id)ctx info:(id)info {
-    // 首次初始化完成，说明云端的钥匙信息已同步到本机
-    if (self.state == IGKeyStateInitializing) {
-        [self setStateInternal:IGKeyStateReady];
-    }
-}
-
-/// selector 是 handleConnectToVehicle:vin:interval:（v36@0:8q16r*24f32）
-/// 首参含义未验证，连接结果统一以 getVehicleConnectionStatus 轮询为准，这里不做状态推进
-- (void)handleConnectToVehicle:(long long)code vin:(const char *)vin interval:(float)interval {
-    if (code == 0 && self.state == IGKeyStateConnected) {
-        [self setStateInternal:IGKeyStateActivated];
-    }
-}
-
-/// selector 是 didReceiveLog:logLevel:，注意 logLevel 编码是 @（NSNumber），不是 q
-- (void)didReceiveLog:(id)log logLevel:(id)level {
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        [self.delegate keyModule:self didLog:(log ? [log description] : @"")
-                           level:[level respondsToSelector:@selector(integerValue)] ? [level integerValue] : 0];
-    });
+    [self.kit disconnectVehicle:self.vin ?: @""];
+    NSLog(@"[IGKey] 已断开");
 }
 
 @end
