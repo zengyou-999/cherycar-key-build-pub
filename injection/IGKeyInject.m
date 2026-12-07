@@ -167,8 +167,11 @@
 }
 
 - (void)actInit {
+    // 初始化在后台队列执行；把回调统一派发回主线程再动 UI
     [[IGKeyModule shared] initializeSDKWithCompletion:^(BOOL ok, NSString *message) {
-        [self showResult:ok message:message];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showResult:ok message:message];
+        });
     }];
 }
 
@@ -179,7 +182,9 @@
 
 - (void)actConnect {
     [[IGKeyModule shared] connectVehicleWithCompletion:^(BOOL ok, NSString *message) {
-        [self showResult:ok message:message];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showResult:ok message:message];
+        });
     }];
 }
 
