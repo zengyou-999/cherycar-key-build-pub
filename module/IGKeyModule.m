@@ -224,7 +224,11 @@ static void igNeutralizeTracking(void) {
     igNeutralizeTracking();
 
     // 单例（仓库强调：不是 alloc init，内部状态才一致）
-    IngeekDigitalKeyKit *kit = [IngeekDigitalKeyKit sharedInstance];
+    // 用 runtime 取类，避免链接期依赖 IngeekDigitalKeyKit 的 ObjC 类符号
+    // （该符号在 framework 中未以 _OBJC_CLASS_$_ 形式导出，静态引用会 link 失败）
+    Class kitClass = NSClassFromString(@"IngeekDigitalKeyKit");
+    IngeekDigitalKeyKit *kit = [kitClass respondsToSelector:@selector(sharedInstance)]
+        ? [kitClass performSelector:@selector(sharedInstance)] : nil;
     IngeekSecureKeyKit *sk   = [IngeekSecureKeyKit sharedInstance];
     if (!kit || !sk) {
         NSString *msg = @"取不到 IngeekDigitalKeyKit/IngeekSecureKeyKit 单例，framework 未嵌入或架构不匹配";
