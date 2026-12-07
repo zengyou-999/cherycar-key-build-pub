@@ -131,40 +131,121 @@ static void igNeutralizeTracking(void) {
 
 #pragma mark - ① 从钥匙串读登录态（真正的"从你的账号获取"）
 
+/// 把 NSData 解成会话字典：JSON / NSKeyedArchiver / plist 都试
+static NSDictionary *igParseSession(NSData *d) {
+    if (!d || !d.length) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if ([obj isKindOfClass:[NSDictionary class]]) return obj;
+    @try { obj = [NSKeyedUnarchiver unarchiveObjectWithData:d]; }
+    @catch (NSException *e) { obj = nil; }
+    if ([obj isKindOfClass:[NSDictionary class]]) return obj;
+    @try { obj = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL]; }
+    @catch (NSException *e) { obj = nil; }
+    if ([obj isKindOfClass:[NSDictionary class]]) return obj;
+    // 有些版本把 JSON 存成字符串
+    NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (txt.length) {
+        NSData *again = [txt dataUsingEncoding:NSUTF8StringEncoding];
+        id j2 = [NSJSONSerialization JSONObjectWithData:again options:0 error:nil];
+        if ([j2 isKindOfClass:[NSDictionary class]]) return j2;
+    }
+    return nil;
+}
+
 - (NSString *)loadSessionFromKeychain {
 #if TARGET_OS_SIMULATOR
     return @"模拟器无钥匙串访问（且 SDK 无模拟器切片）";
 #endif
-    NSString *service = IG_KEYCHAIN_SERVICE;
-    NSDictionary *query = @{
-        (__bridge id)kSecClass:      (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: service,
-        (__bridge id)kSecReturnData:  @YES,
-        (__bridge id)kSecMatchLimit:  (__bridge id)kSecMatchLimitOne
-    };
-    CFTypeRef dataRef = NULL;
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &dataRef);
-    if (status != errSecSuccess || !dataRef) {
-        self.sessionSource = @"CI 兜底（钥匙串未读到会话）";
-        return self.sessionSource;
-    }
-    NSData *data = (__bridge_transfer NSData *)dataRef;
-
-    // cherycar 的会话可能是 JSON，也可能是 archive；两种都试。
+    NSMutableString *diag = [NSMutableString string];
     NSDictionary *session = nil;
-    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if ([json isKindOfClass:[NSDictionary class]]) {
-        session = json;
-    } else {
-        @try { session = [NSKeyedUnarchiver unarchiveObjectWithData:data]; }
-        @catch (NSException *e) { session = nil; }
+    NSString *src = @"";
+
+    // ① NSUserDefaults —— 主二进制实证有 standardUserDefaults / SwiftUI AppStorage，
+    //    并且存在 "session.renewFailAt" 这种点号 key，说明会话键很可能直接在 UD。
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSArray *udKeys = @[@"chery.session.v1", @"session", @"userSession",
+                        @"cherySession", @"sdk.session", @"loginSession"];
+    for (NSString *k in udKeys) {
+        id v = [ud objectForKey:k];
+        if (!v) { [diag appendFormat:@"UD:%@=空 ", k]; continue; }
+        if ([v isKindOfClass:[NSDictionary class]]) {
+            session = (NSDictionary *)v;
+            src = [NSString stringWithFormat:@"UserDefaults/%@", k];
+            [diag appendFormat:@"UD:%@=字典 ", k];
+            break;
+        }
+        NSData *d = nil;
+        if ([v isKindOfClass:[NSData class]]) d = (NSData *)v;
+        else if ([v isKindOfClass:[NSString class]]) d = [(NSString *)v dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *parsed = igParseSession(d);
+        if (parsed) {
+            session = parsed;
+            src = [NSString stringWithFormat:@"UserDefaults/%@", k];
+            [diag appendFormat:@"UD:%@=解析成功 ", k];
+            break;
+        }
+        [diag appendFormat:@"UD:%@=%@ ", k, NSStringFromClass([v class])];
     }
-    if (![session isKindOfClass:[NSDictionary class]]) {
-        self.sessionSource = @"CI 兜底（会话格式无法解析）";
+
+    // ② Keychain —— service 与 account 两种都试（主二进制里 kSecAttrService /
+    //    kSecAttrAccount / kSecClassGenericPassword 各出现 2 次，两种写法都存在）
+    if (!session) {
+        for (int mode = 0; mode < 2 && !session; mode++) {
+            CFStringRef attrKey = (mode == 0) ? kSecAttrService : kSecAttrAccount;
+            NSDictionary *q = @{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)attrKey: IG_KEYCHAIN_SERVICE,
+                (__bridge id)kSecReturnData: @YES,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+            };
+            CFTypeRef ref = NULL;
+            OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &ref);
+            [diag appendFormat:@"KC:%@=st%d ", (mode==0?@"service":@"account"), (int)st];
+            if (st == errSecSuccess && ref) {
+                NSData *d = (__bridge_transfer NSData *)ref;
+                session = igParseSession(d);
+                if (session) src = [NSString stringWithFormat:@"Keychain/%@", (mode==0?@"service":@"account")];
+            }
+        }
+    }
+
+    // ③ 兜底枚举：把所有 GenericPassword 列出来，找内容含 sdkToken/dtspId/"vin" 的
+    if (!session) {
+        NSDictionary *q = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecReturnAttributes: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll
+        };
+        CFTypeRef ref = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &ref);
+        [diag appendFormat:@"KC:枚举=st%d ", (int)st];
+        if (st == errSecSuccess && ref) {
+            NSArray *items = (__bridge_transfer NSArray *)ref;
+            [diag appendFormat:@"共%lu项 ", (unsigned long)items.count];
+            for (NSDictionary *it in items) {
+                NSData *d = it[(__bridge id)kSecValueData];
+                NSString *svc = it[(__bridge id)kSecAttrService] ?: @"?";
+                NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+                NSDictionary *parsed = igParseSession(d);
+                if (parsed && ([txt rangeOfString:@"sdkToken"].location != NSNotFound ||
+                               [txt rangeOfString:@"dtspId"].location  != NSNotFound ||
+                               parsed[@"vin"])) {
+                    session = parsed;
+                    src = [NSString stringWithFormat:@"Keychain/枚举(%@)", svc];
+                    break;
+                }
+                [diag appendFormat:@"[svc=%@,%luB] ", svc, (unsigned long)d.length];
+            }
+        }
+    }
+
+    if (!session) {
+        self.sessionSource = [@"未读到会话 " stringByAppendingString:diag];
         return self.sessionSource;
     }
 
-    // 深层可能嵌在 "session" / "sdk" 子字典里，找一下
+    // 深层可能嵌在 "session" / "sdk" / "data" / "user" 子字典里，找一下
     NSDictionary *flat = session;
     for (NSString *k in @[@"session", @"sdk", @"data", @"user"]) {
         NSDictionary *sub = session[k];
@@ -172,11 +253,10 @@ static void igNeutralizeTracking(void) {
     }
 
     NSString *token = flat[@"sdkToken"] ?: flat[@"sdk_token"];
-    NSString *dtsp  = flat[@"dtspId"]  ?: flat[@"dtspId"];
+    NSString *dtsp  = flat[@"dtspId"]  ?: flat[@"stspId"];
     NSString *asd   = flat[@"asdId"];
     NSString *phone = flat[@"phone"]   ?: flat[@"mobile"];
     NSString *vin   = flat[@"vin"];
-    // stspId 也可能是 userId 的一种，留作备选
     NSString *uid   = dtsp ?: (flat[@"userId"] ?: flat[@"stspId"]);
 
     NSUInteger filled = 0;
@@ -184,15 +264,14 @@ static void igNeutralizeTracking(void) {
     if ([uid   isKindOfClass:[NSString class]] && uid.length)   { self.userId   = uid;   filled++; }
     if ([phone isKindOfClass:[NSString class]] && phone.length) { self.mobile   = phone; filled++; }
     if ([vin   isKindOfClass:[NSString class]] && vin.length)   { self.vin      = vin;   filled++; }
-    // bleId 二进制里没直接字段，尝试常见 key
     NSString *ble = flat[@"bleId"] ?: flat[@"ble"] ?: flat[@"bleSuffix"];
     if ([ble isKindOfClass:[NSString class]] && ble.length)     { self.bleId    = ble;   filled++; }
     (void)asd;
 
     if (filled) {
-        self.sessionSource = [NSString stringWithFormat:@"已从你的 cherycar 会话读取 %lu 项", (unsigned long)filled];
+        self.sessionSource = [NSString stringWithFormat:@"从%@读取 %lu 项", src, (unsigned long)filled];
     } else {
-        self.sessionSource = @"CI 兜底（会话里没找到目标字段）";
+        self.sessionSource = [NSString stringWithFormat:@"找到会话但无目标字段(%@)", src];
     }
     return self.sessionSource;
 }
@@ -205,6 +284,8 @@ static void igNeutralizeTracking(void) {
     return;
 #endif
 
+    // ★ 整个初始化放到后台队列：主线程点击按钮后立即返回，不卡 UI。
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
     // 先读你的账号/车辆
     [self loadSessionFromKeychain];
 
@@ -268,13 +349,33 @@ static void igNeutralizeTracking(void) {
     }
 
     // ④ initSecureKeyWithConfiguration:success:failure: —— 唯一置位 initialized 的入口
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    // ★ 不用 semaphore：SDK 回调很可能回主线程，主线程 wait 会死锁（表现为"卡住"）。
+    //   这里改为异步：回调里继续收尾；8s 无回调则用 dispatch_once 兜底继续。
     __block BOOL secOk = NO;
+    __block BOOL finished = NO;
+    void (^finishBlock)(BOOL) = ^(BOOL ok){
+        if (finished) return; finished = YES;
+        secOk = ok;
+        [self finishInitWithKit:kit secureKit:sk config:config appId:appId secOk:secOk completion:completion];
+    };
     [sk initSecureKeyWithConfiguration:config
-                               success:^(id result) { secOk = YES; dispatch_semaphore_signal(sem); }
-                               failure:^(id error)  { secOk = NO;  dispatch_semaphore_signal(sem); }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)));
+                               success:^(id result) { finishBlock(YES); }
+                               failure:^(id error)  { finishBlock(NO);  }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        finishBlock(NO);
+    });
+    return;  // 异步收尾，函数在此结束
 
+
+    });
+}
+
+
+#pragma mark - 初始化收尾（异步回调共用）
+- (void)finishInitWithKit:(id)kit secureKit:(id)sk config:(id)config
+                    appId:(NSString *)appId secOk:(BOOL)secOk
+               completion:(void (^)(BOOL, NSString *))completion {
     // ⑤ 车型配置：只有你注入了 model 才设置，绝不猜仓库那台车的 JX63_KP02
     Class fmClass = NSClassFromString(@"IngeekFeatureManager");
     if (fmClass) {
@@ -298,6 +399,7 @@ static void igNeutralizeTracking(void) {
         secOk ? @"成功" : @"20s 内无回调（也可能已初始化）"];
     NSLog(@"[IGKey] %@", msg);
     if (completion) completion(YES, msg);
+
 }
 
 #pragma mark - ③ 只读查询本机钥匙（仓库 queryLocalState: 同构，不领料）
