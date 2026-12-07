@@ -1,0 +1,93 @@
+构建注入版 CheryCar（macos-15 备用通道）
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出构建源码
+        uses: actions/checkout@v4
+
+      - name: 从私有仓库取输入文件
+        env:
+          INPUT_TOKEN: ${{ secrets.INPUT_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${INPUT_TOKEN}@github.com/zengyou-999/cherycar-key-build.git" private-inputs
+          test -f private-inputs/inputs/cherycar.ipa
+          # framework 来源二选一：frameworks.zip（已有）或官方 IPA zhuyun.ipa
+          if [ -f private-inputs/inputs/frameworks.zip ]; then
+            echo "FW_SOURCE=private-inputs/inputs/frameworks.zip" >> $GITHUB_ENV
+          elif [ -f private-inputs/inputs/zhuyun.ipa ]; then
+            echo "FW_SOURCE=private-inputs/inputs/zhuyun.ipa" >> $GITHUB_ENV
+          else
+            echo "私有仓库里既没有 frameworks.zip 也没有 zhuyun.ipa，无法提供 IngeekDK" >&2
+            exit 1
+          fi
+          ls -lh private-inputs/inputs/
+
+      - name: 注入账号/车辆/SDK 身份参数
+        env:
+          # SDK 接入身份：由你自己的 Secrets 注入，默认空 => 模块拒绝初始化，
+          # 绝不会用仓库作者或官方的常量。
+          APPID_VAL:  ${{ secrets.IG_APP_ID }}
+          BASE_VAL:   ${{ secrets.IG_BASE_URL }}
+          PATH_VAL:   ${{ secrets.IG_API_PATH }}
+          COMPANY_VAL: ${{ secrets.IG_COMPANY_ID }}
+          MODEL_VAL:  ${{ secrets.IG_VEHICLE_MODEL }}
+          # 登录态/车辆兜底：优先运行时读 cherycar 钥匙串，这里只是兜底
+          UID_VAL:    ${{ secrets.IG_USER_ID }}
+          MOBILE_VAL: ${{ secrets.IG_MOBILE }}
+          TOKEN_VAL:  ${{ secrets.IG_APP_TOKEN }}
+          VIN_VAL:    ${{ secrets.IG_VIN }}
+          BLE_VAL:    ${{ secrets.IG_BLE_ID }}
+        run: |
+          CFG=module/IGKeyConfig.h
+          inject() { # $1=宏名 $2=值
+            if [ -n "$2" ]; then
+              sed -i "" "s/#define $1        @\"[^\"]*\"/#define $1        @\"$2\"/" "$CFG"
+              sed -i "" "s/#define $1      @\"[^\"]*\"/#define $1      @\"$2\"/" "$CFG"
+              sed -i "" "s/#define $1    @\"[^\"]*\"/#define $1    @\"$2\"/" "$CFG"
+              sed -i "" "s/#define $1  @\"[^\"]*\"/#define $1  @\"$2\"/" "$CFG"
+              sed -i "" "s/#define $1 @\"[^\"]*\"/#define $1 @\"$2\"/" "$CFG"
+            fi
+          }
+          inject IG_APP_ID          "$APPID_VAL"
+          inject IG_BASE_URL        "$BASE_VAL"
+          inject IG_API_PATH        "$PATH_VAL"
+          inject IG_COMPANY_ID      "$COMPANY_VAL"
+          inject IG_VEHICLE_MODEL   "$MODEL_VAL"
+          inject IG_FALLBACK_USERID "$UID_VAL"
+          inject IG_FALLBACK_MOBILE "$MOBILE_VAL"
+          inject IG_FALLBACK_APPTOKEN "$TOKEN_VAL"
+          inject IG_FALLBACK_VIN    "$VIN_VAL"
+          inject IG_FALLBACK_BLEID  "$BLE_VAL"
+          echo "--- 注入后的配置（身份为空会在 App 内明确报错，不会用别人的常量）---"
+          cat "$CFG"
+
+      - name: 编译并注入
+        env:
+          IG_KEY_MODULE_SRC: ${{ github.workspace }}/module
+          IG_INJECT_SRC: ${{ github.workspace }}/injection
+        run: |
+          chmod +x scripts/build_injected_ipa.sh
+          # 第二个参数：frameworks.zip 或官方 IPA（脚本都能提取）
+          ./scripts/build_injected_ipa.sh \
+            private-inputs/inputs/cherycar.ipa \
+            "${FW_SOURCE}" \
+            out
+
+      - name: 回传成品到私有仓库
+        env:
+          INPUT_TOKEN: ${{ secrets.INPUT_TOKEN }}
+        run: |
+          cd private-inputs
+          git config user.name "ci-builder"
+          git config user.email "ci-builder@users.noreply.github.com"
+          mkdir -p out
+          cp ../out/cherycar_key.ipa out/cherycar_key.ipa
+          git add -f out/cherycar_key.ipa
+          git commit -m "ci: build output (official SDK direct)" || true
+          git push origin HEAD:main
