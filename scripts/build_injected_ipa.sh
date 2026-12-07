@@ -89,6 +89,10 @@ fi
 
 echo "==> [3/7] 准备源码"
 cp "$MOD_SRC"/*.m "$MOD_SRC"/*.h "$BUILD/"
+# injection/ 里的 IGKeyInject.m 是 @load 注入入口，必须一起拷贝
+if [ -n "${IG_INJECT_SRC:-}" ] && [ -d "$IG_INJECT_SRC" ]; then
+  cp "$IG_INJECT_SRC"/*.m "$IG_INJECT_SRC"/*.h "$BUILD"/ 2>/dev/null || true
+fi
 ls -1 "$BUILD"
 
 echo "==> [4/7] 编译 IGKeyInject.dylib"
