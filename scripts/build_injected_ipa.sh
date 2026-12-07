@@ -77,6 +77,7 @@ for FW in IngeekDK Ares; do
   rm -rf "$APP/Frameworks/$FW.framework"
   cp -R "$FWROOT/$FW.framework" "$APP/Frameworks/$FW.framework"
   rm -rf "$APP/Frameworks/$FW.framework/_CodeSignature"
+  codesign --remove-signature "$APP/Frameworks/$FW.framework/$FW" 2>/dev/null || true
   echo "    $FW.framework"
 done
 # bundle 是 SDK 配置资源，必须一起带上
@@ -102,6 +103,7 @@ xcrun clang -arch arm64 \
   -miphoneos-version-min=17.0 \
   -dynamiclib -fobjc-arc -fobjc-runtime=ios-17.0 \
   -install_name '@rpath/IGKeyInject.dylib' \
+  -rpath '@executable_path/Frameworks' \
   -F "$APP/Frameworks" \
   -framework Foundation -framework UIKit -framework Security \
   -framework IngeekDK -framework Ares \
