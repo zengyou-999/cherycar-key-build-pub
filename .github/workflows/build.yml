@@ -36,7 +36,7 @@ jobs:
           APPID_VAL:  ${{ secrets.IG_APP_ID }}
           BASE_VAL:   ${{ secrets.IG_BASE_URL }}
           PATH_VAL:   ${{ secrets.IG_API_PATH }}
-          COMPANY_VAL:${{ secrets.IG_COMPANY_ID }}
+          COMPANY_VAL: ${{ secrets.IG_COMPANY_ID }}
           MODEL_VAL:  ${{ secrets.IG_VEHICLE_MODEL }}
           # 登录态/车辆兜底：优先运行时读 cherycar 钥匙串，这里只是兜底
           UID_VAL:    ${{ secrets.IG_USER_ID }}
