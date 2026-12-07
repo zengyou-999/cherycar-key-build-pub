@@ -14,6 +14,8 @@
 @property (nonatomic, strong) UIButton *toggle;
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) UITextView *logView;
++ (instancetype)existing;
++ (void)show;
 @end
 
 @implementation IGKeyInject
