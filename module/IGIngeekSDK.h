@@ -123,6 +123,7 @@
 @end
 
 @interface IngeekSecureKeyKit : NSObject
++ (instancetype)sharedInstance;
 - (void)initSecureKeyWithConfiguration:(IngeekConfiguration *)configuration
                                success:(void (^)(id))success
                                failure:(void (^)(id))failure;
