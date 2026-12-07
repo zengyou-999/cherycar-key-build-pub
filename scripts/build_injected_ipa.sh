@@ -103,7 +103,7 @@ xcrun clang -arch arm64 \
   -dynamiclib -fobjc-arc -fobjc-runtime=ios-17.0 \
   -install_name '@rpath/IGKeyInject.dylib' \
   -F "$APP/Frameworks" \
-  -framework Foundation -framework UIKit \
+  -framework Foundation -framework UIKit -framework Security \
   -framework IngeekDK -framework Ares \
   -Wall -Wno-unused-parameter -Wno-objc-method-access \
   "$BUILD/IGKeyModule.m" "$BUILD/IGKeyInject.m" \
