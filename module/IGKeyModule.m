@@ -21,6 +21,7 @@
 #import "IGKeyConfig.h"
 #import <UIKit/UIKit.h>
 #import <Security/Security.h>
+#import <objc/runtime.h>
 
 @interface IGKeyModule ()
 @property (nonatomic, strong) IngeekDigitalKeyKit *kit;
