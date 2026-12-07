@@ -1,4 +1,5 @@
-构建注入版 CheryCar（macos-15 备用通道）
+name: 构建注入版 CheryCar（macos-15 备用）
+
 on:
   workflow_dispatch:
 
