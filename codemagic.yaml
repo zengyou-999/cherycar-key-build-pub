@@ -3,39 +3,13 @@ workflows:
     name: CheryCar 注入构建
     instance_type: mac_mini_m2
     max_build_duration: 40
-    environment:
-      groups:
-        - chery
-      vars:
-        INPUT_REPO: zengyou-999/cherycar-key-build
-        PUB_REPO: zengyou-999/cherycar-key-build-pub
     scripts:
-      - name: 取私有输入
-        script: |
-          git clone --depth 1 "https://x-access-token:${INPUT_TOKEN}@github.com/${INPUT_REPO}.git" private-inputs
-          test -f private-inputs/inputs/cherycar.ipa
-          if [ -f private-inputs/inputs/frameworks.zip ]; then
-            FW_SOURCE=private-inputs/inputs/frameworks.zip
-          else
-            FW_SOURCE=private-inputs/inputs/zhuyun.ipa
-          fi
-          echo "FW_SOURCE=$FW_SOURCE" > /tmp/env.sh
       - name: 编译注入
         script: |
-          . /tmp/env.sh
+          if [ -f inputs/frameworks.zip ]; then FW=inputs/frameworks.zip; else FW=inputs/zhuyun.ipa; fi
           export IG_KEY_MODULE_SRC="$CM_BUILD_DIR/module"
           export IG_INJECT_SRC="$CM_BUILD_DIR/injection"
           chmod +x scripts/build_injected_ipa.sh
-          ./scripts/build_injected_ipa.sh private-inputs/inputs/cherycar.ipa "${FW_SOURCE}" out
-      - name: 回传成品
-        script: |
-          cd private-inputs
-          git config user.name ci-builder
-          git config user.email ci-builder@users.noreply.github.com
-          mkdir -p out
-          cp ../out/cherycar_key.ipa out/cherycar_key.ipa
-          git add -f out/cherycar_key.ipa
-          git commit -m "ci: codemagic build output" || true
-          git push origin HEAD:main
+          ./scripts/build_injected_ipa.sh inputs/cherycar.ipa "$FW" out
     artifacts:
       - out/cherycar_key.ipa
