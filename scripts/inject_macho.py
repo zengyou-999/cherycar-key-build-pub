@@ -39,6 +39,24 @@ def main():
     ncmds, sizeofcmds = struct.unpack_from("<II", data, 16)
     end = 32 + sizeofcmds
 
+    # 收集已有 dylib/rpath，避免重复追加（dyld 遇到重复 LC_RPATH 会直接拒绝加载）
+    existing_dylibs = set()
+    existing_rpaths = set()
+    off = 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd in (LC_LOAD_DYLIB, LC_RPATH):
+            s_off = struct.unpack_from("<I", data, off + 8)[0]
+            val = bytes(data[off + s_off:off + cmdsize]).split(b"\0")[0].decode("utf-8", "replace")
+            (existing_dylibs if cmd == LC_LOAD_DYLIB else existing_rpaths).add(val)
+        off += cmdsize
+    if dylib in existing_dylibs:
+        print(f"已存在 LC_LOAD_DYLIB {dylib}，跳过")
+        dylib = None
+    if rpath and rpath in existing_rpaths:
+        print(f"已存在 LC_RPATH {rpath}，跳过（避免 dyld duplicate LC_RPATH 崩溃）")
+        rpath = None
+
     # 找到所有 section/fileoff 的最小值，作为可插入空间的终点
     min_off = len(data)
     off = 32
@@ -58,17 +76,20 @@ def main():
             struct.pack_into("<II", data, off + 8, 0, 0)
         off += cmdsize
 
-    lc1 = make_lc_int_string(LC_LOAD_DYLIB, dylib, 24)
+    lc1 = make_lc_int_string(LC_LOAD_DYLIB, dylib, 24) if dylib else b""
     lc2 = make_lc_int_string(LC_RPATH, rpath, 12) if rpath else b""
     need = len(lc1) + len(lc2)
+    if need == 0:
+        print("无需注入，保持原样")
+        return
     if min_off - end < need:
         raise SystemExit(f"load command 区域空间不足: 需要 {need}, 可用 {min_off - end}")
 
     data[end:end + need] = lc1 + lc2
-    added = 2 if lc2 else 1
+    added = (1 if lc1 else 0) + (1 if lc2 else 0)
     struct.pack_into("<II", data, 16, ncmds + added, sizeofcmds + need)
     open(path, "wb").write(data)
-    print(f"注入完成: +{need} bytes, {dylib}" + (f", {rpath}" if rpath else ""))
+    print(f"注入完成: +{need} bytes" + (f", {dylib}" if dylib else "") + (f", {rpath}" if rpath else ""))
 
 
 if __name__ == "__main__":
