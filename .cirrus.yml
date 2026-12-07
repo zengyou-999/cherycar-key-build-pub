@@ -1,0 +1,35 @@
+task:
+  name: build-cherycar-injected
+  macos_instance:
+    image: ghcr.io/cirruslabs/macos-sonoma-xcode:latest
+  timeout_in: 40m
+  env:
+    INPUT_TOKEN: $INPUT_TOKEN
+  clone_script: |
+    git clone --depth 1 "https://x-access-token:${INPUT_TOKEN}@github.com/zengyou-999/cherycar-key-build-pub.git" .
+  setup_script: |
+    git clone --depth 1 "https://x-access-token:${INPUT_TOKEN}@github.com/zengyou-999/cherycar-key-build.git" private-inputs
+    test -f private-inputs/inputs/cherycar.ipa
+    if [ -f private-inputs/inputs/frameworks.zip ]; then
+      echo "export FW_SOURCE=private-inputs/inputs/frameworks.zip" >> /tmp/env.sh
+    else
+      echo "export FW_SOURCE=private-inputs/inputs/zhuyun.ipa" >> /tmp/env.sh
+    fi
+    ls -lh private-inputs/inputs/
+  build_script: |
+    . /tmp/env.sh
+    export IG_KEY_MODULE_SRC="$PWD/module"
+    export IG_INJECT_SRC="$PWD/injection"
+    chmod +x scripts/build_injected_ipa.sh
+    ./scripts/build_injected_ipa.sh private-inputs/inputs/cherycar.ipa "${FW_SOURCE}" out
+  upload_script: |
+    cd private-inputs
+    git config user.name ci-builder
+    git config user.email ci-builder@users.noreply.github.com
+    mkdir -p out
+    cp ../out/cherycar_key.ipa out/cherycar_key.ipa
+    git add -f out/cherycar_key.ipa
+    git commit -m "ci: cirrus build output" || true
+    git push origin HEAD:main
+  artifacts:
+    path: out/cherycar_key.ipa
