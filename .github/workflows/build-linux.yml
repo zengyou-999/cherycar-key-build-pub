@@ -1,0 +1,51 @@
+name: 构建注入版 CheryCar（Linux 交叉编译）
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 取 iPhoneOS SDK（sparse clone，只拉 16.5）
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks
+          cd sdks
+          git sparse-checkout set iPhoneOS16.5.sdk
+          cd ..
+          test -d sdks/iPhoneOS16.5.sdk/System/Library/Frameworks
+          du -sh sdks/iPhoneOS16.5.sdk
+          echo "SDK_PATH=$PWD/sdks/iPhoneOS16.5.sdk" >> $GITHUB_ENV
+
+      - name: 编译并注入
+        env:
+          IG_KEY_MODULE_SRC: ${{ github.workspace }}/module
+          IG_INJECT_SRC: ${{ github.workspace }}/injection
+        run: |
+          chmod +x scripts/build_linux.sh
+          ./scripts/build_linux.sh inputs/cherycar.ipa inputs/frameworks.zip out
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: cherycar-key-ipa
+          path: out/cherycar_key.ipa
+          if-no-files-found: error
+
+      - name: 回传私有仓库
+        if: success()
+        env:
+          INPUT_TOKEN: ${{ secrets.INPUT_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${INPUT_TOKEN}@github.com/zengyou-999/cherycar-key-build.git" priv
+          cd priv
+          git config user.name ci-builder
+          git config user.email ci-builder@users.noreply.github.com
+          mkdir -p out
+          cp ../out/cherycar_key.ipa out/cherycar_key.ipa
+          git add -f out/cherycar_key.ipa
+          git commit -m "ci: linux cross-compile output" || true
+          git push origin HEAD:main
