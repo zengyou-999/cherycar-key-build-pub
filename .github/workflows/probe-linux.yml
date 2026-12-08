@@ -1,0 +1,18 @@
+name: probe-linux-toolchain
+on:
+  workflow_dispatch:
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "--- clang ---"; clang --version | head -2
+          echo "--- ld64.lld ---"; which ld64.lld || true; ls /usr/lib/llvm-*/bin/ | grep -i -E "ld64|lld" || true
+          echo "--- lipo/zip/python ---"; which zip python3 lipo || true
+          echo "--- 拉 iOS SDK 试探 ---"
+          curl -sIL -m 25 https://github.com/xybp888/iOS-SDKs/raw/master/iPhoneOS16.5.sdk.zip | grep -iE "^HTTP|content-length" | tail -3 || echo "SDK 下载不可用"
+          echo "--- 交叉编译冒烟 ---"
+          printf 'int f(void){return 42;}\n' > /tmp/t.c
+          clang -target arm64-apple-ios14.0 -c /tmp/t.c -o /tmp/t.o && echo "COMPILE_OK" || echo "COMPILE_FAIL"
+          clang -target arm64-apple-ios14.0 -dynamiclib -nostdlib /tmp/t.o -o /tmp/t.dylib -fuse-ld=lld && echo "LINK_OK" || echo "LINK_FAIL"
+          file /tmp/t.dylib 2>/dev/null || true
