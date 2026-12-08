@@ -68,7 +68,7 @@ ls -1 "$BUILD"
 clang -target arm64-apple-ios15.0 \
   -isysroot "$SDK" \
   -miphoneos-version-min=15.0 \
-  -dynamiclib -fobjc-arc \
+  -dynamiclib -fobjc-arc -fuse-ld=lld \
   -install_name '@rpath/IGKeyInject.dylib' \
   -rpath '@executable_path/Frameworks' \
   -F "$APP/Frameworks" \
